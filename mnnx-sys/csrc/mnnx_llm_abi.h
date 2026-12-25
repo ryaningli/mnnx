@@ -203,6 +203,16 @@ MnnxStatus mnnx_llm_config_use_template(const MnnxLlmConfig* config,
                                         bool* out_value);
 MnnxStatus mnnx_llm_config_reuse_kv(const MnnxLlmConfig* config,
                                     bool* out_value);
+MnnxStatus mnnx_llm_config_prompt_cache(const MnnxLlmConfig* config,
+                                        bool* out_value);
+MnnxStatus mnnx_llm_config_kvcache_mmap(const MnnxLlmConfig* config,
+                                        bool* out_value);
+MnnxStatus mnnx_llm_config_prefix_cache_path(const MnnxLlmConfig* config,
+                                             MnnxLlmBuffer* out_value);
+MnnxStatus mnnx_llm_config_tmp_path(const MnnxLlmConfig* config,
+                                    MnnxLlmBuffer* out_value);
+MnnxStatus mnnx_llm_config_attention_mode(const MnnxLlmConfig* config,
+                                          int32_t* out_value);
 
 /* ---- Llm ---- */
 
@@ -278,8 +288,84 @@ MnnxStatus mnnx_llm_output_tokens(const MnnxLlm* llm,
 MnnxStatus mnnx_llm_current_history(const MnnxLlm* llm, size_t* out_count);
 /* `begin` must not exceed `end`; range semantics are MNN's. */
 MnnxStatus mnnx_llm_erase_history(MnnxLlm* llm, size_t begin, size_t end);
-MnnxStatus mnnx_llm_set_kv_cache_info(MnnxLlm* llm, size_t add,
-                                      size_t remove);
+/*
+ * Status callback for MNN response output. The shim invokes it synchronously
+ * from a custom `std::streambuf` as MNN writes bytes. `data` points to `size`
+ * bytes valid only for the call (never NULL when `size` is non-zero). Returning
+ * `false` stops later callback invocations; MNN generation still completes.
+ * The callback must not let C++ exceptions escape.
+ */
+typedef bool (*MnnxLlmOutputCallback)(void* user_data,
+                                      const uint8_t* data,
+                                      size_t size);
+
+/*
+ * MNN `Llm::response` overloads.
+ *
+ * - If `out_text != NULL`, the shim resets it and copies every byte MNN wrote,
+ *   including `end_with`. If both `callback` and `out_text` are NULL, a NULL
+ *   `std::ostream*` is passed to MNN (output discarded). If `callback != NULL`,
+ *   it is invoked in MNN write order; buffered and callback paths do not
+ *   double-write.
+ * - `end_with == NULL` is passed through unchanged. MNN's token/text/multimodal
+ *   response overloads replace NULL with "\n"; `mnnx_llm_response_messages`
+ *   forwards it to MNN's ChatMessages response, whose prompt-cache delta branch
+ *   keeps the prior `LlmContext::end_with`. Pass "" to suppress the newline.
+ * - Negative `max_new_tokens` leaves MNN's configured default in effect.
+ * - `mnnx_llm_response_tokens` validates non-empty tokens, non-negative ids,
+ *   and model vocabulary like `mnnx_llm_forward`/`mnnx_llm_generate`.
+ * - `mnnx_llm_response_messages` allows empty messages (MNN no-op when loaded).
+ * - `mnnx_llm_response_multimodal` validates prompt structure before requiring
+ *   loaded state, then materializes media like
+ *   `mnnx_llm_tokenizer_encode_multimodal`.
+ * - MNN terminal status after the response maps to
+ *   `MNNX_ERROR_OPERATION_FAILED` (or `MNNX_ERROR_INVALID_STATE` when not
+ *   loaded); NULL pointers map to `MNNX_ERROR_NULL_POINTER`.
+ */
+MnnxStatus mnnx_llm_response_tokens(
+    MnnxLlm* llm, const int32_t* tokens, size_t token_count,
+    const char* end_with, int32_t max_new_tokens,
+    MnnxLlmOutputCallback callback, void* user_data,
+    MnnxLlmBuffer* out_text);
+MnnxStatus mnnx_llm_response_text(
+    MnnxLlm* llm, const char* text,
+    const char* end_with, int32_t max_new_tokens,
+    MnnxLlmOutputCallback callback, void* user_data,
+    MnnxLlmBuffer* out_text);
+MnnxStatus mnnx_llm_response_messages(
+    MnnxLlm* llm, const MnnxChatMessage* messages, size_t message_count,
+    const char* end_with, int32_t max_new_tokens,
+    MnnxLlmOutputCallback callback, void* user_data,
+    MnnxLlmBuffer* out_text);
+MnnxStatus mnnx_llm_response_multimodal(
+    MnnxLlm* llm, const MnnxLlmMediaPrompt* prompt,
+    const char* end_with, int32_t max_new_tokens,
+    MnnxLlmOutputCallback callback, void* user_data,
+    MnnxLlmBuffer* out_text);
+/* Forwards MNN's prompt-cache text sync for `messages`. */
+MnnxStatus mnnx_llm_sync_prompt_cache(
+    MnnxLlm* llm, const MnnxChatMessage* messages, size_t message_count);
+/*
+ * Forwards `filename` and `flag` to MNN's `Llm::setPrefixCacheFile`. MNN
+ * requires `kvcache_mmap=true`; `*out_exists` receives MNN's return value
+ * (whether a valid cache file exists). A `false` result is not an error.
+ * Callers must follow MNN's prefix-cache sequence: a prefill-only response
+ * (`max_new_tokens == 0`) for the cached base prefix before suffix responses.
+ * Calling a normal response directly when a valid cache file exists is not a
+ * supported MNN sequence.
+ */
+MnnxStatus mnnx_llm_set_prefix_cache_file(
+    MnnxLlm* llm, const char* filename, int32_t flag, bool* out_exists);
+/*
+ * Forwards KV-cache add/remove counts and `reserve` pairs `(begin, count)` to
+ * MNN's `Llm::setKVCacheInfo`. `reserve_pair_count` is the number of pairs and
+ * `reserve` holds `2 * reserve_pair_count` i32 values. The shim copies the
+ * values into stable `MnnxLlm` storage because MNN stores the `int*` in its KV
+ * metadata until the next forward/sync.
+ */
+MnnxStatus mnnx_llm_set_kv_cache_info(
+    MnnxLlm* llm, size_t add, size_t remove,
+    const int32_t* reserve, size_t reserve_pair_count);
 /* `stage` is MNN's `Llm::Stage`: 0 = Prefill, 1 = Decode. */
 MnnxStatus mnnx_llm_switch_mode(MnnxLlm* llm, int32_t stage);
 MnnxStatus mnnx_llm_reuse_kv(const MnnxLlm* llm, bool* out_reuse);

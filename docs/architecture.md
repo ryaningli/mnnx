@@ -344,9 +344,10 @@ explicitly set by the caller into JSON objects. `LlmOptions::prepare()` emits
 one typed object when at least one typed field/sampler key is set, then each
 raw `config_json` override in insertion order. Typed keys are written in fixed
 insertion order: `backend_type`, `thread_num`, `precision`, `power`, `memory`,
-`mllm` (when `media_runtime` was set), then sampler keys. Non-finite floats
-fail preparation with `ErrorKind::InvalidArgument` (raw `-1`) before any native
-call; thread counts outside `i32` fail the same way.
+`reuse_kv`, `prompt_cache`, `kvcache_mmap`, `prefix_cache_path`, `tmp_path`,
+`attention_mode`, `mllm` (when `media_runtime` was set), then sampler keys.
+Non-finite floats fail preparation with `ErrorKind::InvalidArgument` (raw `-1`)
+before any native call; thread counts outside `i32` fail the same way.
 
 | Rust field / setter | JSON key | Value / notes |
 |---|---|---|
@@ -355,6 +356,12 @@ call; thread counts outside `i32` fail the same way.
 | `LlmOptions::precision`, `MediaRuntimeOptions::precision` | `precision` | `normal`, `high`, `low`, `low_bf16` |
 | `LlmOptions::power`, `MediaRuntimeOptions::power` | `power` | `normal`, `high`, `low` |
 | `LlmOptions::memory`, `MediaRuntimeOptions::memory` | `memory` | `normal`, `high`, `low` |
+| `LlmOptions::reuse_kv` | `reuse_kv` | boolean; MNN decides how KV state is kept across calls |
+| `LlmOptions::prompt_cache` | `prompt_cache` | boolean; enables MNN prompt-cache prefix matching for `response_messages` |
+| `LlmOptions::kvcache_mmap` | `kvcache_mmap` | boolean; MNN requires it for `setPrefixCacheFile` |
+| `LlmOptions::prefix_cache_path` | `prefix_cache_path` | string; caller-owned directory for MNN prefix cache files |
+| `LlmOptions::tmp_path` | `tmp_path` | string; caller-selected MNN temporary cache directory |
+| `LlmOptions::attention_mode` | `attention_mode` | `i32`; MNN owns bit encoding and reuse adjustment |
 | `LlmOptions::media_runtime` | `mllm` | nested object with the keys above; explicitly set even when empty (`"mllm":{}`) |
 | `LlmOptions::sampler` | top-level sampler keys | flattened into the typed object; empty `SamplerConfig` adds no keys |
 | `LlmOptions::config_json` | raw JSON strings | appended after the typed object in insertion order, untouched |
@@ -420,11 +427,14 @@ its JSON into `jinja.context` with MNN's `ujson`, then refreshing
 5. On any patch or load failure, destroys the native handle before returning
    the error.
 
-Before `load` succeeds, configuration/dump/capability/`reuse_kv` calls work
-against the snapshot, while runtime calls (`reset`, `generate_init`, `forward`,
-`sample`, `generate`, tokenizer encode/decode, template rendering, context and
-history, `erase_history`, `set_kv_cache_info`, `switch_mode`) return
-`InvalidState` from the shim.
+Before `load` succeeds, configuration/dump/capability/`reuse_kv` and cache
+getter calls work against the snapshot, while runtime calls (`reset`,
+`generate_init`, `forward`, `sample`, `generate`, `response_*`,
+`sync_prompt_cache`, `set_prefix_cache_file`, tokenizer encode/decode, template
+rendering, context and history, `erase_history`, `set_kv_cache_info`,
+`switch_mode`) return `InvalidState` from the shim. Cache paths
+(`prefix_cache_path`, `tmp_path`, `kvcache_mmap`) are configuration captured by
+MNN during `load`, so set them through `LlmOptions` before opening.
 
 ### 7.3 Generation and sampling
 
@@ -459,11 +469,43 @@ history, `erase_history`, `set_kv_cache_info`, `switch_mode`) return
 - Context/history: `context()` returns scalar snapshot fields under MNN's
   context mutex; `history_tokens()`/`output_tokens()` copy the vectors under
   the same mutex; `current_history()`, `erase_history(begin, end)` (shim
-  requires `begin <= end`), `set_kv_cache_info(add, remove)` (reserve pointer
-  fixed to null/0), `switch_mode(Stage)` (`Prefill=0`, `Decode=1`).
+  requires `begin <= end`), `set_kv_cache_info(add, remove, Option<&[i32]>)`
+  (reserve `(begin, count)` pairs copied into stable shim storage for MNN's
+  `KVMeta` lifetime), `switch_mode(Stage)` (`Prefill=0`, `Decode=1`).
+- Response/cache: `response_tokens`, `response_text`, `response_messages`, and
+  `response_multimodal` (each plus a `*_with_callback` streaming variant)
+  forward MNN's `Llm::response` overloads. MNN owns template application where
+  applicable, history rollback, generation, and terminal status.
+  `response_messages` is the overload that uses MNN's prompt-cache prefix
+  matching, delta prefill, and edited-history reuse; the other overloads call
+  MNN's token response path and do not take that prefix-cache branch.
+  `end_with == None` passes NULL: MNN's token/text/multimodal overloads default
+  it to `"\n"`, while the `response_messages` prompt-cache delta path keeps the
+  previous `LlmContext::end_with`; `Some("")` suppresses it. Buffered calls copy
+  raw bytes; callback calls receive raw MNN write chunks (UTF-8 can be split)
+  and contain panics in the FFI trampoline, resuming the first panic after MNN
+  returns.
+- `sync_prompt_cache(&[ChatMessage])` forwards MNN's prompt-cache text sync for
+  post-processed assistant replies. `set_prefix_cache_file(filename, flag)`
+  forwards MNN's disk prefix-cache selection and returns MNN's bool result
+  (false when `kvcache_mmap` is off or the layout is unsupported; not an
+  error). MNN requires `kvcache_mmap=true` and manages file naming under
+  `prefix_cache_path`; the caller chooses directory/filenames and owns disk
+  lifecycle. Callers must follow MNN's prefix-cache sequence: a prefill-only
+  response (`max_new_tokens == Some(0)`) for the cached base prefix before
+  suffix responses.
+- Multi-turn and branching: `response_messages` with `prompt_cache=true` lets
+  MNN reuse the unchanged conversation prefix across turns. Callers can edit
+  the message list and call `erase_history(begin, end)` to return to an earlier
+  token boundary for an in-memory branch; MNN's prompt-cache handling owns the
+  resulting reuse/replay policy. MNN exposes disk prefix caching through
+  `setPrefixCacheFile`; it does not expose a generic KV snapshot file format,
+  so `mnnx` binds MNN's prefix-cache API rather than inventing one.
 - `capabilities()` returns `is_visual`/`is_audio`/`has_talker` from the config
   snapshot; `config()` shares the snapshot; `dump_config()`/`set_config()`
-  operate on MNN's config; `reuse_kv()` reads the snapshot flag.
+  operate on MNN's config; `reuse_kv()` and the cache getters
+  (`prompt_cache`, `kvcache_mmap`, `prefix_cache_path`, `tmp_path`,
+  `attention_mode`) read the snapshot.
 
 `LlmStatus` maps MNN values `-1..=5` to `NotLoaded`, `Running`,
 `NormalFinished`, `MaxTokensFinished`, `UserCancel`, `InternalError`,
@@ -520,16 +562,35 @@ integer ranges. Video parts are not bound.
   `Llm::tokenizer_encode_multimodal` check MNN's context status after the call
   and map MNN error statuses to shim errors instead of returning empty or
   partial results.
-- `mnnx_llm_tokenizer_encode_multimodal` validates prompt structure and input
-  descriptors before the loaded-state check, then checks `llm->loaded` before
+- `mnnx_llm_tokenizer_encode_multimodal` and
+  `mnnx_llm_response_multimodal` validate prompt structure and input
+  descriptors before the loaded-state check, then check `llm->loaded` before
   any file or image decoding. This keeps argument errors deterministic while
   ensuring unloaded handles return `InvalidState` before media side effects.
+- `mnnx_llm_response_*` uses a shim `std::streambuf` to adapt MNN's
+  `std::ostream` output to an optional C callback and/or owned `MnnxLlmBuffer`;
+  the shim clears MNN's `LlmContext::os` before the response returns so later
+  raw generation calls cannot write through a destroyed stream. MNN terminal
+  status is checked after the response and mapped like `Llm::generate`
+  (OperationFailed, InvalidState when unloaded).
+- `mnnx_llm_set_kv_cache_info` copies caller reserve pairs into
+  `MnnxLlm::kv_reserve` because MNN retains the `int*` pointer in `KVMeta`
+  until the next forward/sync; no Rust slice lifetime escapes.
 
 ### 7.5 Current scope and limitations
 
-- No high-level chat, conversation management, streaming `response`, UTF-8
-  rendering, or generation loop exists in the library; callers and examples
-  drive MNN's steps.
+- `mnnx` exposes MNN's low-level `Llm::response` transports and cache controls
+  but adds no Rust chat/session manager, streaming framework, UTF-8 renderer,
+  or generation loop; callers and examples drive conversation flow.
+- MNN's disk prefix cache stores a prefix keyed by a caller-chosen filename
+  under `prefix_cache_path`; there is no public MNN generic KV state snapshot
+  format. `mnnx` therefore leaves branch/cache-file lifecycle management to the
+  caller instead of inventing a cross-process snapshot format.
+- MNN's prompt-cache prefix matching is reached through `response_messages`;
+  `response_tokens`, `response_text`, and `response_multimodal` call MNN's token
+  response path and do not receive prompt-cache prefix reuse. Multimodal
+  responses therefore re-run media encoding and full prefill on each call
+  unless the caller drives MNN's low-level KV/history APIs.
 - `ErrorKind` carries classification and raw code only; it has no message or
   operation context. Examples add context when reporting failures.
 - MNN's `Llm::set_config` return value controls success; the shim merges the
@@ -541,9 +602,10 @@ integer ranges. Video parts are not bound.
 - `Tokenizer::decode` applies the `<0xNN>` normalization only to the
   single-token path, matching `Llm::tokenizer_decode`.
 - Runtime/executor objects, shared-context backend options, device tensor
-  allocation/copy helpers, full Express operator graphs, LLM response streams,
-  prefix caches, tuning/LoRA/TTS/embedding APIs, debug log callbacks, and video
-  media remain deliberately unbound (see `docs/fidelity-contract.md`).
+  allocation/copy helpers, full Express operator graphs, embedding-input LLM
+  response/forward/generate, tuning/LoRA/TTS/embedding APIs, debug log
+  callbacks, and video media remain deliberately unbound (see
+  `docs/fidelity-contract.md`).
 
 ## 8. Core Operating Notes
 

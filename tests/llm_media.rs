@@ -319,6 +319,70 @@ fn vlm_multimodal_path_generation_and_context() {
 }
 
 #[test]
+fn vlm_response_multimodal_streams_and_reports_full_prompt() {
+    let Some((model, image)) = vlm_assets("VLM response multimodal test") else {
+        return;
+    };
+    let _guard = lock_model();
+    let options = LlmOptions::new()
+        .with_sampler(SamplerConfig::greedy())
+        .with_prompt_cache(true)
+        .with_reuse_kv(true)
+        .with_kvcache_mmap(false)
+        .with_config_json(r#"{"use_template":false}"#);
+    let prompt = MediaPrompt::new(vlm_template("img0")).with_image(
+        "img0",
+        ImageInput::from_path(&image).expect("image path input"),
+    );
+    let mut llm = Llm::open(&model, &options).expect("open VLM model for response");
+
+    let first = llm
+        .response_multimodal(&prompt, Some(""), Some(4))
+        .expect("response_multimodal");
+    assert!(!first.is_empty(), "multimodal response must produce bytes");
+    let first_context = llm
+        .context()
+        .expect("context after first multimodal response");
+    assert!(first_context.prompt_len > 0);
+    assert!(first_context.vision_us > 0, "vision_us must be positive");
+    assert_eq!(first_context.audio_us, 0);
+    assert!(matches!(
+        first_context.status,
+        LlmStatus::NormalFinished | LlmStatus::MaxTokensFinished
+    ));
+
+    let second = llm
+        .response_multimodal(&prompt, Some(""), Some(4))
+        .expect("second response_multimodal");
+    assert!(
+        !second.is_empty(),
+        "second multimodal response must produce bytes"
+    );
+    let second_context = llm
+        .context()
+        .expect("context after second multimodal response");
+    assert_eq!(
+        second_context.prompt_len, first_context.prompt_len,
+        "MNN multimodal response re-evaluates the full prompt without prompt-cache delta"
+    );
+    assert!(second_context.all_seq_len > first_context.all_seq_len);
+
+    llm.reset().expect("reset before callback response");
+    let mut chunks = Vec::new();
+    let mut callback_calls = 0_usize;
+    llm.response_multimodal_with_callback(&prompt, Some(""), Some(4), |chunk| {
+        callback_calls += 1;
+        chunks.extend_from_slice(chunk);
+    })
+    .expect("response_multimodal_with_callback");
+    assert!(callback_calls > 0, "callback must receive output chunks");
+    assert_eq!(
+        chunks, first,
+        "callback chunks must equal buffered output for greedy generation"
+    );
+}
+
+#[test]
 fn vlm_rgb8_and_encoded_png_are_equivalent() {
     let Some((model, image)) = vlm_assets("VLM RGB8/PNG equivalence test") else {
         return;

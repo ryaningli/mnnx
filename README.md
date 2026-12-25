@@ -13,7 +13,8 @@ lifetimes, error mapping, and builders.
 - **Core inference** (default build): `Interpreter`, `Session`, `HostTensor`,
   typed inputs/outputs, resizing, operator callbacks, and session stats.
 - **LLM** (`llm` feature): `Llm`, `LlmConfig`, `Tokenizer`, `LlmOptions`,
-  `SamplerConfig`, media prompts, and `Var` under `mnnx::llm`.
+  `SamplerConfig`, media prompts, and `Var` under `mnnx::llm`, including MNN's
+  `response` methods, prompt/KV cache controls, and disk prefix-cache hooks.
 
 ## Installation
 
@@ -97,6 +98,36 @@ fn main() -> mnnx::Result<()> {
 Drive tokens with `reset`, `generate_init`, `forward`, `sample`, `is_stop`,
 and `tokenizer_decode`, or call `Llm::generate`.
 
+For multi-turn chat, let MNN's `response` own template rendering, prompt-cache
+prefix matching, and generation while Rust owns the message list and output
+sink:
+
+```rust
+use mnnx::llm::{ChatMessage, Llm, LlmOptions};
+
+fn chat(model: &str) -> mnnx::Result<()> {
+    let mut llm = Llm::open(
+        model,
+        &LlmOptions::new().with_prompt_cache(true).with_reuse_kv(true),
+    )?;
+    let mut messages = vec![ChatMessage::new("user", "Hello")];
+    let reply = llm.response_messages(&messages, Some(""), Some(128))?;
+    let assistant = String::from_utf8_lossy(&reply).into_owned();
+    println!("{assistant}");
+    messages.push(ChatMessage::new("assistant", assistant));
+    messages.push(ChatMessage::new("user", "Again"));
+    let _ = llm.response_messages(&messages, Some(""), Some(128))?;
+    Ok(())
+}
+```
+
+`Llm::set_prefix_cache_file` exposes MNN's disk prefix-cache files under the
+configured `prefix_cache_path` (`kvcache_mmap=true` required); callers manage
+directories and filenames and follow MNN's prefix-cache sequence (a
+prefill-only response for the cached base prefix before suffix responses).
+`Llm::erase_history` and `Llm::set_kv_cache_info` expose MNN's history/KV
+rollback controls.
+
 ## Examples
 
 ```bash
@@ -106,12 +137,23 @@ cargo run -p mnnx --example ppocr -- /path/to/line.jpg \
   --rec-model /path/to/rec.mnn --dict /path/to/dict.txt
 cargo run -p mnnx --example mnnx-cli --features llm -- \
   /path/to/model --prompt "Hello" --greedy
+cargo run -p mnnx --example mnnx-cli --features llm -- \
+  /path/to/model --show-stats
 ```
 
 - `ppocr` — PP-OCR text detection and recognition using core inference. Omit
   `--det-model` to recognize the whole image as a single line.
-- `mnnx-cli` — one-shot text, vision, or audio prompts with an explicit LLM
-  token loop.
+- `mnnx-cli` — interactive multi-turn chat (run without `--prompt`/media) with
+  streaming output, MNN prompt/KV cache reuse, `/help`, `/stats`, `/reset`,
+  `/regen`, and `/exit`; `--show-stats` prints cache-aware prefill/decode stats
+  after every turn (`effective` prompt speed counts cached + evaluated tokens
+  over this turn's prefill time, so cache hits raise it; `eval` reports tokens
+  actually prefilled), and `/stats` prints the last turn's stats even without
+  `--show-stats`. `--prompt` without `-i` and media inputs stay one-shot.
+  Cache flags include `--prompt-cache`/`--no-prompt-cache`,
+  `--reuse-kv`/`--no-reuse-kv` (interactive/response mode), `--kvcache-mmap`,
+  `--prefix-cache-dir`, `--tmp-path`, and `--attention-mode`; one-shot mode
+  rejects the response-only prompt-cache/reuse-kv flags.
 
 ## Benchmarking
 

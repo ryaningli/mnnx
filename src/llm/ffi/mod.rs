@@ -16,8 +16,10 @@ use crate::error::{Error, Result};
 use crate::llm::token::TokenId;
 
 mod engine;
+mod output;
 
 pub(crate) use self::engine::*;
+pub(crate) use self::output::OutputCallbackState;
 
 /// Converts a Rust string into a NUL-terminated C string.
 ///
@@ -359,6 +361,11 @@ config_scalar_getter!(config_is_audio, mnnx_llm_config_is_audio, bool);
 config_scalar_getter!(config_has_talker, mnnx_llm_config_has_talker, bool);
 config_scalar_getter!(config_use_template, mnnx_llm_config_use_template, bool);
 config_scalar_getter!(config_reuse_kv, mnnx_llm_config_reuse_kv, bool);
+config_scalar_getter!(config_prompt_cache, mnnx_llm_config_prompt_cache, bool);
+config_scalar_getter!(config_kvcache_mmap, mnnx_llm_config_kvcache_mmap, bool);
+config_string_getter!(config_prefix_cache_path, mnnx_llm_config_prefix_cache_path);
+config_string_getter!(config_tmp_path, mnnx_llm_config_tmp_path);
+config_scalar_getter!(config_attention_mode, mnnx_llm_config_attention_mode, i32);
 
 // ---- Tokenizer ----
 

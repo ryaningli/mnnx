@@ -614,3 +614,91 @@ extern "C" MnnxStatus mnnx_llm_config_reuse_kv(const MnnxLlmConfig* config,
         return MNNX_ERROR_INTERNAL;
     }
 }
+
+extern "C" MnnxStatus mnnx_llm_config_prompt_cache(
+    const MnnxLlmConfig* config, bool* out_value) {
+    if (out_value == nullptr) {
+        return MNNX_ERROR_NULL_POINTER;
+    }
+    *out_value = false;
+    const MnnxStatus ready = mnnx_internal_require_config(config);
+    if (ready != MNNX_OK) {
+        return ready;
+    }
+    try {
+        std::lock_guard<std::mutex> lock(config->config->mutex);
+        *out_value = config->config->config->prompt_cache();
+        return MNNX_OK;
+    } catch (...) {
+        return MNNX_ERROR_INTERNAL;
+    }
+}
+
+extern "C" MnnxStatus mnnx_llm_config_kvcache_mmap(
+    const MnnxLlmConfig* config, bool* out_value) {
+    if (out_value == nullptr) {
+        return MNNX_ERROR_NULL_POINTER;
+    }
+    *out_value = false;
+    const MnnxStatus ready = mnnx_internal_require_config(config);
+    if (ready != MNNX_OK) {
+        return ready;
+    }
+    try {
+        std::lock_guard<std::mutex> lock(config->config->mutex);
+        *out_value = config->config->config->kvcache_mmap();
+        return MNNX_OK;
+    } catch (...) {
+        return MNNX_ERROR_INTERNAL;
+    }
+}
+
+extern "C" MnnxStatus mnnx_llm_config_prefix_cache_path(
+    const MnnxLlmConfig* config, MnnxLlmBuffer* out_value) {
+    const MnnxStatus ready = require_config_and_buffer(config, out_value);
+    if (ready != MNNX_OK) {
+        return ready;
+    }
+    try {
+        std::lock_guard<std::mutex> lock(config->config->mutex);
+        return mnnx_internal_set_string(
+            out_value, config->config->config->prefix_cache_path());
+    } catch (...) {
+        return MNNX_ERROR_INTERNAL;
+    }
+}
+
+extern "C" MnnxStatus mnnx_llm_config_tmp_path(
+    const MnnxLlmConfig* config, MnnxLlmBuffer* out_value) {
+    const MnnxStatus ready = require_config_and_buffer(config, out_value);
+    if (ready != MNNX_OK) {
+        return ready;
+    }
+    try {
+        std::lock_guard<std::mutex> lock(config->config->mutex);
+        return mnnx_internal_set_string(
+            out_value, config->config->config->tmp_path());
+    } catch (...) {
+        return MNNX_ERROR_INTERNAL;
+    }
+}
+
+extern "C" MnnxStatus mnnx_llm_config_attention_mode(
+    const MnnxLlmConfig* config, int32_t* out_value) {
+    if (out_value == nullptr) {
+        return MNNX_ERROR_NULL_POINTER;
+    }
+    *out_value = 0;
+    const MnnxStatus ready = mnnx_internal_require_config(config);
+    if (ready != MNNX_OK) {
+        return ready;
+    }
+    try {
+        std::lock_guard<std::mutex> lock(config->config->mutex);
+        *out_value = static_cast<int32_t>(
+            config->config->config->attention_mode());
+        return MNNX_OK;
+    } catch (...) {
+        return MNNX_ERROR_INTERNAL;
+    }
+}

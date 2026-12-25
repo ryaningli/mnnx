@@ -103,7 +103,7 @@ extern "C" MnnxLlm* mnnx_llm_create(const char* config_path,
         }
         auto* handle = new MnnxLlm{
             owned.get(),
-            std::make_shared<MnnxConfigSnapshot>(std::move(snapshot)), false};
+            std::make_shared<MnnxConfigSnapshot>(std::move(snapshot)), false, {}};
         owned.release();
         return handle;
     } catch (...) {
@@ -686,17 +686,37 @@ extern "C" MnnxStatus mnnx_llm_erase_history(MnnxLlm* llm, size_t begin,
     }
 }
 
-extern "C" MnnxStatus mnnx_llm_set_kv_cache_info(MnnxLlm* llm, size_t add,
-                                                 size_t remove) {
+extern "C" MnnxStatus mnnx_llm_set_kv_cache_info(
+    MnnxLlm* llm, size_t add, size_t remove,
+    const int32_t* reserve, size_t reserve_pair_count) {
     const MnnxStatus ready = mnnx_internal_require_llm(llm, false);
     if (ready != MNNX_OK) {
         return ready;
+    }
+    if (reserve_pair_count >
+            static_cast<size_t>(std::numeric_limits<int>::max()) ||
+        reserve_pair_count > std::numeric_limits<size_t>::max() / 2) {
+        return MNNX_ERROR_INVALID_ARGUMENT;
+    }
+    if (reserve_pair_count > 0 && reserve == nullptr) {
+        return MNNX_ERROR_NULL_POINTER;
     }
     if (!llm->loaded) {
         return MNNX_ERROR_INVALID_STATE;
     }
     try {
-        llm->llm->setKVCacheInfo(add, remove, nullptr, 0);
+        llm->kv_reserve.clear();
+        if (reserve_pair_count > 0) {
+            const size_t value_count = reserve_pair_count * 2;
+            llm->kv_reserve.reserve(value_count);
+            for (size_t i = 0; i < value_count; ++i) {
+                llm->kv_reserve.push_back(static_cast<int>(reserve[i]));
+            }
+        }
+        int* reserve_ptr =
+            llm->kv_reserve.empty() ? nullptr : llm->kv_reserve.data();
+        llm->llm->setKVCacheInfo(
+            add, remove, reserve_ptr, static_cast<int>(reserve_pair_count));
         return MNNX_OK;
     } catch (...) {
         return MNNX_ERROR_INTERNAL;

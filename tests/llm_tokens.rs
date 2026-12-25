@@ -6,6 +6,7 @@
 
 #![cfg(feature = "llm")]
 
+use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
@@ -351,7 +352,15 @@ fn llm_manual_forward_sample_and_generate_flow() {
     assert_eq!(error.raw_code(), -1);
     llm.erase_history(0, history_count)
         .expect("erase full history");
-    llm.set_kv_cache_info(0, history_count)
+    let error = llm
+        .set_kv_cache_info(0, history_count, Some(&[1]))
+        .expect_err("odd reserve pair count must be rejected");
+    assert_eq!(error.kind(), ErrorKind::InvalidArgument);
+    assert_eq!(error.raw_code(), -1);
+    llm.set_kv_cache_info(0, history_count, Some(&[0, 0]))
+        .expect("set_kv_cache_info with reserve pair");
+    llm.reset().expect("reset after reserve update");
+    llm.set_kv_cache_info(0, history_count, None)
         .expect("set_kv_cache_info");
     llm.switch_mode(Stage::Prefill).expect("switch to prefill");
     llm.switch_mode(Stage::Decode).expect("switch to decode");
@@ -396,6 +405,11 @@ fn llm_config_snapshot_getters_and_errors() {
     let has_talker = config.has_talker().expect("has_talker");
     let _ = config.use_template().expect("use_template");
     let _ = config.reuse_kv().expect("reuse_kv");
+    let _ = config.prompt_cache().expect("prompt_cache");
+    let _ = config.kvcache_mmap().expect("kvcache_mmap");
+    let _ = config.prefix_cache_path().expect("prefix_cache_path");
+    let _ = config.tmp_path().expect("tmp_path");
+    let _ = config.attention_mode().expect("attention_mode");
     assert_eq!(
         cloned.system_prompt().unwrap(),
         config.system_prompt().unwrap()
@@ -416,6 +430,8 @@ fn llm_config_snapshot_getters_and_errors() {
     let patched_options = LlmOptions::new()
         .with_backend(mnnx::Backend::Cpu)
         .with_threads(1)
+        .with_prompt_cache(true)
+        .with_prefix_cache_path("prefixcache")
         .with_sampler(SamplerConfig::greedy().with_max_new_tokens(12));
     let mut patched = Llm::open(&directory, &patched_options).expect("open patched llm");
     let patched_config = patched.config().expect("patched config");
@@ -424,6 +440,13 @@ fn llm_config_snapshot_getters_and_errors() {
         "greedy"
     );
     assert_eq!(patched_config.max_new_tokens().expect("max_new_tokens"), 12);
+    assert!(patched_config.prompt_cache().expect("prompt_cache"));
+    assert_eq!(
+        patched_config
+            .prefix_cache_path()
+            .expect("prefix_cache_path"),
+        "prefixcache"
+    );
     assert!(
         patched
             .dump_config()
@@ -917,7 +940,7 @@ fn history_erase_and_error_recovery() {
         .expect_err("empty generate tokens must be rejected");
     assert_eq!(error.kind(), ErrorKind::InvalidArgument);
 
-    llm.set_kv_cache_info(0, prompt_two.len())
+    llm.set_kv_cache_info(0, prompt_two.len(), None)
         .expect("set_kv_cache_info");
     llm.switch_mode(Stage::Prefill).expect("switch to prefill");
     llm.switch_mode(Stage::Decode).expect("switch to decode");
@@ -940,5 +963,246 @@ fn history_erase_and_error_recovery() {
             .max_new_tokens()
             .expect("max_new_tokens"),
         16
+    );
+}
+
+#[test]
+fn llm_response_overloads_and_callback_streaming() {
+    let Some(model_path) = env_model_path() else {
+        return;
+    };
+    let _guard = lock_model();
+    let options = || {
+        LlmOptions::new()
+            .with_sampler(SamplerConfig::greedy())
+            .with_prompt_cache(true)
+            .with_reuse_kv(true)
+            .with_kvcache_mmap(false)
+    };
+
+    let mut llm = Llm::open(&model_path, &options()).expect("open response llm");
+    let tokens = llm.tokenizer_encode("Hello", true).expect("encode prompt");
+    assert!(!tokens.is_empty());
+    let buffered = llm
+        .response_tokens(&tokens, Some(""), Some(2))
+        .expect("response_tokens");
+    assert!(
+        !buffered.is_empty(),
+        "response_tokens must produce output bytes"
+    );
+    assert!(
+        !llm.output_tokens().expect("output_tokens").is_empty(),
+        "response_tokens must record generated tokens"
+    );
+    let context = llm.context().expect("context after response_tokens");
+    assert_eq!(context.prompt_len, tokens.len());
+    assert!(context.prefill_us > 0, "prefill timing must be recorded");
+    assert!(context.all_seq_len >= tokens.len());
+    assert!(matches!(
+        context.status,
+        LlmStatus::NormalFinished | LlmStatus::MaxTokensFinished
+    ));
+    llm.reset()
+        .expect("reset before raw generate after response");
+    let generated_after_response = llm
+        .generate(&tokens, Some(1))
+        .expect("raw generate after response");
+    assert!(
+        !generated_after_response.is_empty(),
+        "raw generate after response must succeed without a dangling output stream"
+    );
+    drop(llm);
+
+    let mut streamed = Llm::open(&model_path, &options()).expect("open second response llm");
+    let mut chunks = Vec::new();
+    let mut callback_calls = 0_usize;
+    streamed
+        .response_tokens_with_callback(&tokens, Some(""), Some(2), |chunk| {
+            callback_calls += 1;
+            chunks.extend_from_slice(chunk);
+        })
+        .expect("response_tokens_with_callback");
+    assert!(callback_calls > 0, "callback must receive output chunks");
+    assert_eq!(
+        chunks, buffered,
+        "callback chunks must equal buffered output for greedy generation"
+    );
+
+    streamed.reset().expect("reset before response_text");
+    let text_reply = streamed
+        .response_text("Hello", Some(""), Some(1))
+        .expect("response_text");
+    assert!(
+        !text_reply.is_empty(),
+        "response_text must produce output bytes"
+    );
+    streamed
+        .reset()
+        .expect("reset before streaming response_text");
+    let mut text_chunks = Vec::new();
+    streamed
+        .response_text_with_callback("Hello", Some(""), Some(1), |chunk| {
+            text_chunks.extend_from_slice(chunk);
+        })
+        .expect("response_text_with_callback");
+    assert_eq!(
+        text_chunks, text_reply,
+        "text callback chunks must equal buffered output for greedy generation"
+    );
+
+    streamed
+        .reset()
+        .expect("reset before first messages response");
+    let first_messages = [ChatMessage::new("user", "Hello")];
+    let first_reply = streamed
+        .response_messages(&first_messages, Some(""), Some(1))
+        .expect("first response_messages");
+    assert!(
+        !first_reply.is_empty(),
+        "first response_messages must produce output bytes"
+    );
+    let first_context = streamed
+        .context()
+        .expect("context after first messages response");
+    let mut messages = first_messages.to_vec();
+    messages.push(ChatMessage::new(
+        "assistant",
+        String::from_utf8_lossy(&first_reply).into_owned(),
+    ));
+    messages.push(ChatMessage::new("user", "Again"));
+    let second_prompt_tokens = {
+        let rendered = streamed
+            .apply_chat_template_messages(&messages)
+            .expect("render second messages");
+        let add_special = !streamed.has_chat_template().expect("has_chat_template");
+        streamed
+            .tokenizer_encode(&rendered, add_special)
+            .expect("encode second messages")
+            .len()
+    };
+    let second_reply = streamed
+        .response_messages(&messages, Some(""), Some(1))
+        .expect("second response_messages");
+    assert!(
+        !second_reply.is_empty(),
+        "second response_messages must produce output bytes"
+    );
+    let second_context = streamed
+        .context()
+        .expect("context after second messages response");
+    assert!(
+        second_context.all_seq_len > first_context.all_seq_len,
+        "second turn must grow MNN's sequence length"
+    );
+    assert!(
+        second_context.prompt_len < second_prompt_tokens,
+        "second turn must reuse the prompt-cache prefix (eval {} of {})",
+        second_context.prompt_len,
+        second_prompt_tokens
+    );
+
+    streamed
+        .reset()
+        .expect("reset before messages callback response");
+    let mut message_chunks = Vec::new();
+    streamed
+        .response_messages_with_callback(&first_messages, Some(""), Some(1), |chunk| {
+            message_chunks.extend_from_slice(chunk);
+        })
+        .expect("response_messages_with_callback");
+    assert_eq!(
+        message_chunks, first_reply,
+        "messages callback chunks must equal buffered output for greedy generation"
+    );
+
+    streamed.reset().expect("reset before callback panic test");
+    let panic_outcome = panic::catch_unwind(AssertUnwindSafe(|| {
+        let _ = streamed.response_text_with_callback("Hello", Some(""), Some(1), |_chunk| {
+            panic!("callback panic");
+        });
+    }));
+    let payload = panic_outcome.expect_err("callback panic must resume after response");
+    assert_eq!(
+        payload.downcast_ref::<&str>(),
+        Some(&"callback panic"),
+        "resumed payload must be the original panic"
+    );
+    let after_panic = streamed.context().expect("context after callback panic");
+    assert!(
+        matches!(
+            after_panic.status,
+            LlmStatus::NormalFinished | LlmStatus::MaxTokensFinished
+        ),
+        "response must still complete when callback panics"
+    );
+    streamed.reset().expect("reset after callback panic");
+    let recovered = streamed
+        .response_text("Hello", Some(""), Some(1))
+        .expect("response after callback panic");
+    assert!(
+        !recovered.is_empty(),
+        "handle must remain usable after callback panic"
+    );
+
+    let mut synced = messages.clone();
+    synced.push(ChatMessage::new(
+        "assistant",
+        String::from_utf8_lossy(&second_reply).into_owned(),
+    ));
+    streamed
+        .sync_prompt_cache(&synced)
+        .expect("sync_prompt_cache");
+
+    for (label, error) in [
+        (
+            "tokens NUL end_with",
+            streamed
+                .response_tokens(&tokens, Some("bad\0end"), Some(1))
+                .expect_err("NUL end_with must be rejected"),
+        ),
+        (
+            "tokens empty",
+            streamed
+                .response_tokens(&[], Some(""), Some(1))
+                .expect_err("empty tokens must be rejected"),
+        ),
+        (
+            "tokens max overflow",
+            streamed
+                .response_tokens(&tokens, Some(""), Some(usize::MAX))
+                .expect_err("usize::MAX max_new_tokens must be rejected"),
+        ),
+        (
+            "text NUL text",
+            streamed
+                .response_text("bad\0text", Some(""), Some(1))
+                .expect_err("NUL response text must be rejected"),
+        ),
+        (
+            "text max overflow",
+            streamed
+                .response_text("Hello", None, Some(usize::MAX))
+                .expect_err("usize::MAX max_new_tokens must be rejected"),
+        ),
+        (
+            "messages NUL content",
+            streamed
+                .response_messages(
+                    &[ChatMessage::new("user", "bad\0content")],
+                    Some(""),
+                    Some(1),
+                )
+                .expect_err("NUL message content must be rejected"),
+        ),
+    ] {
+        assert_eq!(error.kind(), ErrorKind::InvalidArgument, "{label}");
+        assert_eq!(error.raw_code(), -1, "{label}");
+    }
+
+    assert!(
+        !streamed
+            .set_prefix_cache_file("unused", 0)
+            .expect("prefix cache query"),
+        "prefix cache requires kvcache_mmap and must report false without error"
     );
 }

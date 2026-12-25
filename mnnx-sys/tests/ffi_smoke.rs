@@ -1220,6 +1220,7 @@ mod llm {
         let mut count = 0_usize;
         let mut context = ffi::MnnxLlmContext::default();
         let mut capabilities = ffi::MnnxLlmCapabilities::default();
+        let response_text_input = CString::new("Hello").expect("static text is valid");
 
         unsafe {
             assert_eq!(
@@ -1256,6 +1257,26 @@ mod llm {
             );
             assert_eq!(
                 ffi::mnnx_llm_config_max_new_tokens(ptr::null(), &mut int_value),
+                ffi::MNNX_ERROR_NULL_POINTER
+            );
+            assert_eq!(
+                ffi::mnnx_llm_config_prompt_cache(ptr::null(), &mut bool_value),
+                ffi::MNNX_ERROR_NULL_POINTER
+            );
+            assert_eq!(
+                ffi::mnnx_llm_config_kvcache_mmap(ptr::null(), &mut bool_value),
+                ffi::MNNX_ERROR_NULL_POINTER
+            );
+            assert_eq!(
+                ffi::mnnx_llm_config_prefix_cache_path(ptr::null(), &mut bytes),
+                ffi::MNNX_ERROR_NULL_POINTER
+            );
+            assert_eq!(
+                ffi::mnnx_llm_config_tmp_path(ptr::null(), &mut bytes),
+                ffi::MNNX_ERROR_NULL_POINTER
+            );
+            assert_eq!(
+                ffi::mnnx_llm_config_attention_mode(ptr::null(), &mut int_value),
                 ffi::MNNX_ERROR_NULL_POINTER
             );
 
@@ -1371,7 +1392,70 @@ mod llm {
                 ffi::MNNX_ERROR_NULL_POINTER
             );
             assert_eq!(
-                ffi::mnnx_llm_set_kv_cache_info(ptr::null_mut(), 0, 0),
+                ffi::mnnx_llm_set_kv_cache_info(ptr::null_mut(), 0, 0, ptr::null(), 0),
+                ffi::MNNX_ERROR_NULL_POINTER
+            );
+            assert_eq!(
+                ffi::mnnx_llm_response_tokens(
+                    ptr::null_mut(),
+                    tokens_array.as_ptr(),
+                    tokens_array.len(),
+                    ptr::null(),
+                    -1,
+                    None,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                ),
+                ffi::MNNX_ERROR_NULL_POINTER
+            );
+            assert_eq!(
+                ffi::mnnx_llm_response_text(
+                    ptr::null_mut(),
+                    response_text_input.as_ptr(),
+                    ptr::null(),
+                    -1,
+                    None,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                ),
+                ffi::MNNX_ERROR_NULL_POINTER
+            );
+            assert_eq!(
+                ffi::mnnx_llm_response_messages(
+                    ptr::null_mut(),
+                    ptr::null(),
+                    0,
+                    ptr::null(),
+                    -1,
+                    None,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                ),
+                ffi::MNNX_ERROR_NULL_POINTER
+            );
+            assert_eq!(
+                ffi::mnnx_llm_response_multimodal(
+                    ptr::null_mut(),
+                    ptr::null(),
+                    ptr::null(),
+                    -1,
+                    None,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                ),
+                ffi::MNNX_ERROR_NULL_POINTER
+            );
+            assert_eq!(
+                ffi::mnnx_llm_sync_prompt_cache(ptr::null_mut(), ptr::null(), 0),
+                ffi::MNNX_ERROR_NULL_POINTER
+            );
+            assert_eq!(
+                ffi::mnnx_llm_set_prefix_cache_file(
+                    ptr::null_mut(),
+                    response_text_input.as_ptr(),
+                    0,
+                    &mut bool_value,
+                ),
                 ffi::MNNX_ERROR_NULL_POINTER
             );
             assert_eq!(
@@ -2268,6 +2352,65 @@ mod llm {
         unsafe { ffi::mnnx_llm_destroy(llm) };
     }
     #[test]
+    fn llm_config_cache_getters_return_configured_and_default_values() {
+        let configured = TempDir::new("config-cache");
+        std::fs::write(
+            configured.0.join("config.json"),
+            r#"{
+                "prompt_cache": true,
+                "kvcache_mmap": true,
+                "prefix_cache_path": "custom_prefix",
+                "tmp_path": "custom_tmp",
+                "attention_mode": 10
+            }"#,
+        )
+        .expect("config.json must be writable");
+        let configured_path = path_cstring(&configured.0);
+        let mut status = ffi::MNNX_OK;
+        let config = unsafe { ffi::mnnx_llm_config_create(configured_path.as_ptr(), &mut status) };
+        assert_eq!(status, ffi::MNNX_OK);
+        assert!(!config.is_null());
+        assert!(read_config_bool(config, ffi::mnnx_llm_config_prompt_cache));
+        assert!(read_config_bool(config, ffi::mnnx_llm_config_kvcache_mmap));
+        assert_eq!(
+            read_config_string(config, ffi::mnnx_llm_config_prefix_cache_path),
+            "custom_prefix"
+        );
+        assert_eq!(
+            read_config_string(config, ffi::mnnx_llm_config_tmp_path),
+            "custom_tmp"
+        );
+        assert_eq!(
+            read_config_i32(config, ffi::mnnx_llm_config_attention_mode),
+            10
+        );
+        unsafe { ffi::mnnx_llm_config_destroy(config) };
+
+        let defaults = TempDir::new("config-cache-default");
+        std::fs::write(
+            defaults.0.join("config.json"),
+            r#"{"system_prompt": "hello"}"#,
+        )
+        .expect("config.json must be writable");
+        let defaults_path = path_cstring(&defaults.0);
+        let config = unsafe { ffi::mnnx_llm_config_create(defaults_path.as_ptr(), &mut status) };
+        assert_eq!(status, ffi::MNNX_OK);
+        assert!(!config.is_null());
+        assert!(!read_config_bool(config, ffi::mnnx_llm_config_prompt_cache));
+        assert!(!read_config_bool(config, ffi::mnnx_llm_config_kvcache_mmap));
+        assert_eq!(
+            read_config_string(config, ffi::mnnx_llm_config_prefix_cache_path),
+            "prefixcache"
+        );
+        assert_eq!(
+            read_config_string(config, ffi::mnnx_llm_config_tmp_path),
+            ""
+        );
+        assert!(read_config_i32(config, ffi::mnnx_llm_config_attention_mode) > 0);
+        unsafe { ffi::mnnx_llm_config_destroy(config) };
+    }
+
+    #[test]
     fn llm_config_getters_validate_null_pointers() {
         let mut bytes = ffi::MnnxLlmBuffer::default();
         let mut float_value = 0.0_f32;
@@ -2357,6 +2500,26 @@ mod llm {
                 ffi::MNNX_ERROR_NULL_POINTER
             );
             assert_eq!(
+                ffi::mnnx_llm_config_prompt_cache(ptr::null(), &mut bool_value),
+                ffi::MNNX_ERROR_NULL_POINTER
+            );
+            assert_eq!(
+                ffi::mnnx_llm_config_kvcache_mmap(ptr::null(), &mut bool_value),
+                ffi::MNNX_ERROR_NULL_POINTER
+            );
+            assert_eq!(
+                ffi::mnnx_llm_config_prefix_cache_path(ptr::null(), &mut bytes),
+                ffi::MNNX_ERROR_NULL_POINTER
+            );
+            assert_eq!(
+                ffi::mnnx_llm_config_tmp_path(ptr::null(), &mut bytes),
+                ffi::MNNX_ERROR_NULL_POINTER
+            );
+            assert_eq!(
+                ffi::mnnx_llm_config_attention_mode(ptr::null(), &mut int_value),
+                ffi::MNNX_ERROR_NULL_POINTER
+            );
+            assert_eq!(
                 ffi::mnnx_tokenizer_decode_many(ptr::null_mut(), [1_i32].as_ptr(), 1, &mut bytes),
                 ffi::MNNX_ERROR_NULL_POINTER
             );
@@ -2370,6 +2533,79 @@ mod llm {
         };
         let _guard = lock_model();
         let llm = create_loaded_llm(&config_path);
+
+        let mut prefix_exists = true;
+        // SAFETY: llm is loaded; null filename is rejected by the shim.
+        assert_eq!(
+            unsafe { ffi::mnnx_llm_set_prefix_cache_file(llm, ptr::null(), 0, &mut prefix_exists) },
+            ffi::MNNX_ERROR_NULL_POINTER
+        );
+        // SAFETY: llm is loaded; null reserve with a non-zero pair count is
+        // rejected by the shim.
+        assert_eq!(
+            unsafe { ffi::mnnx_llm_set_kv_cache_info(llm, 0, 0, ptr::null(), 1) },
+            ffi::MNNX_ERROR_NULL_POINTER
+        );
+        let reserve_pair = [0_i32, 0_i32];
+        // SAFETY: llm is loaded and reserve_pair holds one (begin, count) pair.
+        assert_eq!(
+            unsafe { ffi::mnnx_llm_set_kv_cache_info(llm, 0, 0, reserve_pair.as_ptr(), 1) },
+            ffi::MNNX_OK
+        );
+        // SAFETY: llm is loaded; clearing the reserve pairs is valid.
+        assert_eq!(
+            unsafe { ffi::mnnx_llm_set_kv_cache_info(llm, 0, 0, ptr::null(), 0) },
+            ffi::MNNX_OK
+        );
+        let response_tokens_array = [1_i32];
+        // SAFETY: llm is loaded; null tokens with a non-zero count is rejected.
+        assert_eq!(
+            unsafe {
+                ffi::mnnx_llm_response_tokens(
+                    llm,
+                    ptr::null(),
+                    1,
+                    ptr::null(),
+                    -1,
+                    None,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                )
+            },
+            ffi::MNNX_ERROR_NULL_POINTER
+        );
+        // SAFETY: llm is loaded; an empty token count is rejected before MNN.
+        assert_eq!(
+            unsafe {
+                ffi::mnnx_llm_response_tokens(
+                    llm,
+                    response_tokens_array.as_ptr(),
+                    0,
+                    ptr::null(),
+                    -1,
+                    None,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                )
+            },
+            ffi::MNNX_ERROR_INVALID_ARGUMENT
+        );
+        // SAFETY: llm is loaded; null messages with a non-zero count is rejected.
+        assert_eq!(
+            unsafe {
+                ffi::mnnx_llm_response_messages(
+                    llm,
+                    ptr::null(),
+                    1,
+                    ptr::null(),
+                    -1,
+                    None,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                )
+            },
+            ffi::MNNX_ERROR_NULL_POINTER
+        );
 
         let mut capabilities = ffi::MnnxLlmCapabilities::default();
         // SAFETY: llm is loaded and capabilities is writable.
@@ -2838,7 +3074,9 @@ mod llm {
         assert_eq!(generated_history_count, history_tokens.len());
         // SAFETY: llm is live and generated_history_count is a valid count.
         assert_eq!(
-            unsafe { ffi::mnnx_llm_set_kv_cache_info(llm, 0, generated_history_count) },
+            unsafe {
+                ffi::mnnx_llm_set_kv_cache_info(llm, 0, generated_history_count, ptr::null(), 0)
+            },
             ffi::MNNX_OK
         );
         // SAFETY: llm is loaded.

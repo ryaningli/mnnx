@@ -312,18 +312,23 @@ The matrix below records each MNN API behind these types.
 | `Llm::generate(Express::VARP, int)` | — | — | deliberately unbound | Embedding-input generation; same reason as `forward(VARP)`. |
 | `Llm::getOutputs`, `Llm::getOutputIndex`, `Llm::forwardRaw` | — | — | deliberately unbound | Raw hidden-state and internal graph output accessors; full Express graph binding is out of scope. |
 | `Llm::gen_attention_mask`, `Llm::gen_position_ids`, `Llm::embedding` | — | — | deliberately unbound | Public Express graph helpers for mask/position/embedding graphs; only the logits `Var` from `forward` is bound. |
-| `Llm::setKVCacheInfo(add, remove, reserve, n_reserve)` | `mnnx_llm_set_kv_cache_info` | `Llm::set_kv_cache_info(&mut self, add, remove)` | bound | `add`/`remove` are passed through; optional reserve pointer/length are fixed to null/0. |
+| `Llm::setKVCacheInfo(add, remove, reserve, n_reserve)` | `mnnx_llm_set_kv_cache_info` | `Llm::set_kv_cache_info(&mut self, add, remove, reserve: Option<&[i32]>)` | bound | `add`/`remove` and `(begin, count)` reserve pairs are passed through; the shim copies the pairs into stable `MnnxLlm` storage because MNN retains the `int*` in `KVMeta` until the next forward/sync. `None`/empty maps to NULL/0; odd lengths and pair counts outside `i32` fail `InvalidArgument` in Rust. |
 | `Llm::getCurrentHistory` | `mnnx_llm_current_history` | `Llm::current_history(&self)` | bound | Direct MNN query; requires loaded state. |
 | `Llm::eraseHistory(begin, end)` | `mnnx_llm_erase_history` | `Llm::erase_history(&mut self, begin, end)` | bound | Shim checks `begin <= end` and loaded state; range semantics are MNN's. |
 | `Llm::switchMode(Stage)` | `mnnx_llm_switch_mode` | `Llm::switch_mode(&mut self, Stage)`, `Stage::{Prefill, Decode}` | bound | Mode values map directly to MNN `Stage` (`0`/`1`); shim rejects other values. |
 | `Llm::getContext` and `LlmContext` | `mnnx_llm_context` (`MnnxLlmContext`), `mnnx_llm_history_tokens`, `mnnx_llm_output_tokens` | `Llm::context(&self) -> Result<LlmContext>`, `LlmContext`, `LlmStatus`, `Llm::history_tokens(&self)`, `Llm::output_tokens(&self)` | bound | Scalar snapshot fields, token vectors, current token, and status are copied under MNN's context mutex. `os`, `end_with`, `generate_str`, `log_buffer`, and the mutex are not exposed. `current_token < 0` becomes `None`; status maps `-1..=5` to `LlmStatus`; unknown status or negative length/time becomes an internal error (`-3`). `history_tokens`/`output_tokens` require loaded state. |
 | `Llm::has_chat_template`, `Llm::apply_chat_template(const std::string&)`, `Llm::apply_chat_template(const ChatMessages&)` | `mnnx_llm_has_chat_template`, `mnnx_llm_apply_chat_template`, `mnnx_llm_apply_chat_template_messages` | `Llm::{has_chat_template, apply_chat_template, apply_chat_template_messages}`, `ChatMessage::{new, json, role, content}` | bound | MNN renders templates and supplies configured system prompts. `ChatMessage::json` preserves the `"json"` role/content pair shape. Requires loaded state. |
-| `Llm::response(...)` overloads (vector, string, chat messages, embeddings, multimodal) | — | — | deliberately unbound | High-level generation/streaming convenience that writes to `std::ostream`; `mnnx` is a low-level binding and examples own chat orchestration. |
+| `Llm::response(const std::vector<int>&, std::ostream*, const char*, int)` | `mnnx_llm_response_tokens` (`MnnxLlmBuffer` optional, `MnnxLlmOutputCallback` optional) | `Llm::{response_tokens, response_tokens_with_callback}` | bound | Token slices must be non-empty; negative/out-of-vocabulary IDs fail `InvalidArgument` before MNN. `end_with == NULL` keeps MNN's `"\n"` default; `Some("")` suppresses it. The shim adapts MNN's `std::ostream` writes to a custom `std::streambuf` that forwards raw bytes to an optional callback and/or owned output buffer (binding glue Section 3.6). MNN terminal status maps to `OperationFailed`. |
+| `Llm::response(const std::string&, std::ostream*, const char*, int)` | `mnnx_llm_response_text` | `Llm::{response_text, response_text_with_callback}` | bound | NUL validation in Rust; MNN owns template application, tokenization, history, and generation. Calls MNN's token response path and does not take the chat-messages prompt-cache branch. Same output transport/status rules as token response. |
+| `Llm::response(const ChatMessages&, std::ostream*, const char*, int)` | `mnnx_llm_response_messages` | `Llm::{response_messages, response_messages_with_callback}` | bound | Empty messages are forwarded (MNN no-op when loaded); NUL in role/content/end-with fails `InvalidArgument`. MNN owns template rendering, prompt-cache prefix matching/delta prefill, edited-history reuse, and cache text updates. |
+| `Llm::response(const MultimodalPrompt&, std::ostream*, const char*, int)` | `mnnx_llm_response_multimodal` | `Llm::{response_multimodal, response_multimodal_with_callback}` | bound | Prompt structure/input descriptors are validated before the loaded-state check; media materialization uses the same glue as multimodal tokenization (Section 3.4); MNN owns multimodal template policy, decoding, marker matching, and generation. Calls MNN's token response path and does not take the chat-messages prompt-cache branch. |
+| `Llm::response(Express::VARP, ...)` (embedding input) | — | — | deliberately unbound | Embedding-input response requires caller-built Express input graphs, outside the contract; token/text/messages/media response paths are bound. |
 | `Llm::setDebugCallback` | — | — | deliberately unbound | LLM operator debug callback hook; core `Session` callbacks remain the bound callback surface. |
 | `Llm::tuning(TuneType, std::vector<int>)` | — | — | deliberately unbound | Offline tuning/op-encoder optimization API; outside the runtime binding. |
 | `Llm::create_lora` | — | — | deliberately unbound | LoRA adapter creation/side-loading is a tuning/adaptation workflow, not part of the runtime handle contract. |
 | `Llm::generateTTS`, `Llm::generateWavform`, `Llm::setWavformCallback` | — | — | deliberately unbound | Talker/TTS waveform generation and callbacks are outside the token-level LLM contract. |
-| `Llm::setPrefixCacheFile`, `Llm::syncPromptCache` | — | — | deliberately unbound | Optional prefix/prompt-cache management hooks are not part of the Public API Contract; configuration reachable through `set_config` still flows through MNN. |
+| `Llm::setPrefixCacheFile(const std::string&, int)` | `mnnx_llm_set_prefix_cache_file` | `Llm::set_prefix_cache_file(&mut self, &str, flag: i32) -> Result<bool>` | bound | Forwards `filename` and `flag` unchanged; MNN requires `kvcache_mmap=true` and returns whether a valid cache file exists (`false` is not an error). MNN validates/names files under `prefix_cache_path`; caller owns the directory and per-branch filenames/disk lifecycle, and must follow MNN's sequence (prefill-only response for the cached base prefix before suffix responses; calling a normal response directly against an existing cache is not supported by MNN). |
+| `Llm::syncPromptCache(const ChatMessages&)` | `mnnx_llm_sync_prompt_cache` | `Llm::sync_prompt_cache(&mut self, &[ChatMessage])` | bound | NUL validation in Rust; forwards MNN prompt-cache text synchronization after post-processing an assistant reply. |
 | `Llm::getLog` | — | — | deliberately unbound | Compile-time-gated diagnostic log buffer; `mnnx` has no logging framework. |
 | `Llm::getExecutor` | — | — | deliberately unbound | Exposes MNN's runtime manager/executor object; runtime introspection beyond capabilities is out of scope. |
 | `Embedding` subclass (`createEmbedding`, `ids_embedding`, `txt_embedding`, `dist`, `cos_sim`, `dim`) | — | — | deliberately unbound | Embedding-specific API is not part of the binding contract; only the `Llm` token flow is bound. |
@@ -336,6 +341,7 @@ The matrix below records each MNN API behind these types.
 | `LlmConfig` config dump | `mnnx_llm_config_dump` (`MnnxLlmBuffer`) | `LlmConfig::dump_json(&self)` | bound | Returns `config_.dump()` bytes as UTF-8. |
 | `LlmConfig::{sampler_type, temperature, topK, topP, minP, tfsZ, typical, repetition_penalty, presence_penalty, frequency_penalty, penalty_window, ngram, ngram_factor, penalty_sampler}` | `mnnx_llm_config_sampler_type`, `mnnx_llm_config_temperature`, `mnnx_llm_config_top_k`, `mnnx_llm_config_top_p`, `mnnx_llm_config_min_p`, `mnnx_llm_config_tfs_z`, `mnnx_llm_config_typical`, `mnnx_llm_config_repetition_penalty`, `mnnx_llm_config_presence_penalty`, `mnnx_llm_config_frequency_penalty`, `mnnx_llm_config_penalty_window`, `mnnx_llm_config_ngram`, `mnnx_llm_config_ngram_factor`, `mnnx_llm_config_penalty_sampler` | `LlmConfig::{sampler_type, temperature, top_k, top_p, min_p, tfs_z, typical, repetition_penalty, presence_penalty, frequency_penalty, penalty_window, ngram, ngram_factor, penalty_sampler}` | bound | MNN getters own alias/fallback handling (for example `top_k`/`topK`); Rust only translates types and errors. |
 | `LlmConfig::{max_new_tokens, max_all_tokens, system_prompt, tokenizer_file, is_visual, is_audio, has_talker, use_template, reuse_kv}` and the `model_type` config key | `mnnx_llm_config_max_new_tokens`, `mnnx_llm_config_max_all_tokens`, `mnnx_llm_config_system_prompt`, `mnnx_llm_config_tokenizer_file`, `mnnx_llm_config_model_type`, `mnnx_llm_config_is_visual`, `mnnx_llm_config_is_audio`, `mnnx_llm_config_has_talker`, `mnnx_llm_config_use_template`, `mnnx_llm_config_reuse_kv` | `LlmConfig::{max_new_tokens, max_all_tokens, system_prompt, tokenizer_file, model_type, is_visual, is_audio, has_talker, use_template, reuse_kv}` | bound | `model_type` reads the snapshot's `model_type` key because the MNN header exposes it as a config value rather than a standalone accessor. Booleans come back through out-parameters. |
+| `LlmConfig::{prompt_cache, kvcache_mmap, prefix_cache_path, tmp_path, attention_mode}` | `mnnx_llm_config_prompt_cache`, `mnnx_llm_config_kvcache_mmap`, `mnnx_llm_config_prefix_cache_path`, `mnnx_llm_config_tmp_path`, `mnnx_llm_config_attention_mode` | `LlmConfig::{prompt_cache, kvcache_mmap, prefix_cache_path, tmp_path, attention_mode}` | bound | Reads MNN's KV/prompt-cache configuration under the shared snapshot mutex; `attention_mode` is MNN's resolved value (including MNN's reuse-kv adjustment). |
 | `LlmConfig` list/map getters (`mixed_samplers`, `logit_bias`, `banned_tokens`, `tie_embeddings`, `key_value_shape`, `ple_quant`) and remaining getters (model paths, talker/speculative settings, etc.) | Not individually wrapped; readable through `mnnx_llm_config_dump` | Via `LlmConfig::dump_json()` | deliberately unbound | Keeping the typed surface focused avoids duplicating MNN's configuration schema; the full JSON remains reachable. `LlmConfig` is read-only in Rust; patches use `Llm::set_config`. |
 
 #### `Tokenizer`
@@ -383,15 +389,20 @@ The matrix below records each MNN API behind these types.
 
 `LlmOptions`, `MediaRuntimeOptions`, and `SamplerConfig` are `Option`-based
 builders. `LlmOptions::{new, with_backend, with_threads, with_precision,
-with_power, with_memory, with_media_runtime, with_sampler, with_config_json}`
-and its getters (`backend`, `threads`, `precision`, `power`, `memory`,
-`media_runtime`, `sampler`, `config_json_overrides`), plus
+with_power, with_memory, with_reuse_kv, with_prompt_cache, with_kvcache_mmap,
+with_prefix_cache_path, with_tmp_path, with_attention_mode,
+with_media_runtime, with_sampler, with_config_json}` and its getters
+(`backend`, `threads`, `precision`, `power`, `memory`, `reuse_kv`,
+`prompt_cache`, `kvcache_mmap`, `prefix_cache_path`, `tmp_path`,
+`attention_mode`, `media_runtime`, `sampler`, `config_json_overrides`), plus
 `MediaRuntimeOptions::{new, with_backend, with_threads, with_precision,
 with_power, with_memory, backend, threads, precision, power, memory}` and
 `SamplerConfig::new`, emit only explicitly set fields. Unset fields are omitted
 from the patch so MNN's own configuration defaults remain in effect. Typed
 fields are written in a fixed order (`backend_type`, `thread_num`, `precision`,
-`power`, `memory`, `mllm`, then sampler keys); the typed object is emitted only
+`power`, `memory`, `reuse_kv`, `prompt_cache`, `kvcache_mmap`,
+`prefix_cache_path`, `tmp_path`, `attention_mode`, `mllm`, then sampler keys);
+the typed object is emitted only
 when at least one typed field/sampler key is set. Raw `config_json` overrides
 are applied after the typed object in insertion order. Non-finite floats fail
 option preparation with `ErrorKind::InvalidArgument` (raw `-1`) before any
@@ -404,6 +415,12 @@ native call; thread counts outside `i32` fail the same way.
 | `LlmOptions::precision`, `MediaRuntimeOptions::precision` | `precision` | `normal`, `high`, `low`, `low_bf16` |
 | `LlmOptions::power`, `MediaRuntimeOptions::power` | `power` | `normal`, `high`, `low` |
 | `LlmOptions::memory`, `MediaRuntimeOptions::memory` | `memory` | `normal`, `high`, `low` |
+| `LlmOptions::reuse_kv` | `reuse_kv` | boolean; omitted when unset (MNN default) |
+| `LlmOptions::prompt_cache` | `prompt_cache` | boolean; omitted when unset (MNN default) |
+| `LlmOptions::kvcache_mmap` | `kvcache_mmap` | boolean; omitted when unset (MNN default) |
+| `LlmOptions::prefix_cache_path` | `prefix_cache_path` | JSON-escaped string; MNN captures it at load |
+| `LlmOptions::tmp_path` | `tmp_path` | JSON-escaped string; MNN captures it at load |
+| `LlmOptions::attention_mode` | `attention_mode` | `i32`; MNN owns the bit encoding and reuse adjustment |
 | `LlmOptions::media_runtime` | `mllm` | nested object with the above keys; explicitly set even when empty (`"mllm":{}`) |
 | `LlmOptions::sampler` | top-level sampler keys | flattened into the typed object; empty `SamplerConfig` adds no keys |
 | `LlmOptions::config_json` | raw JSON | Applied after the typed object in insertion order |
@@ -440,7 +457,7 @@ that mapping to MNN.
 ## 3. Binding Glue
 
 The following are the only behaviors implemented outside direct MNN method
-passthrough. All five live in the C shim and use MNN types.
+passthrough. All live in the C shim and use MNN types.
 
 ### 3.1 Config snapshot load including directory resolution and `context_file` merge
 
@@ -543,6 +560,36 @@ successful load the shim calls `mnnx_internal_merge_context_file` on the
 wrapper snapshot under the same mutex so the snapshot matches MNN's final
 loaded configuration (`context_file` changes applied through `set_config` are
 re-read in the same way).
+
+### 3.6 LLM response output transport and KV reserve lifetime
+
+MNN's `Llm::response` overloads write generated text through
+`std::ostream*`. The shim adapts that stream with a custom
+`CallbackStreamBuf : std::streambuf` so the same MNN call can deliver raw bytes
+to an optional C callback (`MnnxLlmOutputCallback`), copy them into an owned
+`MnnxLlmBuffer`, or both. MNN still owns template rendering, tokenization,
+prompt-cache prefix matching/delta prefill on the chat-messages overload,
+generation, and status; the shim only maps byte writes. The shim clears
+`LlmContext::os` when the synchronous response returns because MNN retains the
+stream pointer for later raw generation calls. `end_with == NULL` is passed
+through unchanged: MNN's token/text/multimodal overloads default it to `"\n"`,
+while the ChatMessages prompt-cache delta path keeps the prior
+`LlmContext::end_with`. `""` suppresses MNN's trailing newline. A `false` callback
+return stops later callback invocations but does not cancel MNN generation;
+Rust catches callback panics inside the FFI trampoline and resumes the first
+panic after the native call returns (Section 1.4).
+
+`Llm::setKVCacheInfo` accepts an `int* reserve` pointer that MNN stores in
+`KVMeta` until the next forward/sync. `mnnx_llm_set_kv_cache_info` copies the
+caller's `(begin, count)` pairs into `MnnxLlm::kv_reserve` and passes that
+stable pointer to MNN so a temporary Rust slice cannot dangle. This is a
+pointer-lifetime adaptation only; the reserve semantics and validation remain
+MNN's.
+
+Prefix-cache file naming/validation (`setPrefixCacheFile`) and prompt-cache
+text sync/matching (`syncPromptCache`, `Llm::response(ChatMessages)`) are
+direct MNN passthroughs; `mnnx` does not implement a cache format, state file,
+or prefix matcher.
 
 ## 4. Review Governance Checklist
 

@@ -5,12 +5,15 @@
 //! status code while preserving raw codes.
 
 use std::ffi::CStr;
+use std::os::raw::{c_char, c_void};
 use std::ptr::{self, NonNull};
 
 use mnnx_sys::ffi;
 
-use super::ChatMessages;
-use super::{bytes_output, handle_from_status, scalar_output, string_output, token_output};
+use super::{
+    ChatMessages, LlmBuffer, OutputCallbackState, bytes_output, handle_from_status, scalar_output,
+    string_output, token_output,
+};
 use crate::error::{Error, Result};
 use crate::llm::token::TokenId;
 
@@ -156,6 +159,339 @@ pub(crate) fn llm_stoped(llm: NonNull<ffi::MnnxLlm>) -> Result<bool> {
     })
 }
 
+type ResponseCall<'a> = Box<
+    dyn FnOnce(
+            *const c_char,
+            i32,
+            ffi::MnnxLlmOutputCallback,
+            *mut c_void,
+            *mut ffi::MnnxLlmBuffer,
+        ) -> ffi::MnnxStatus
+        + 'a,
+>;
+
+fn response_buffered(
+    end_with: Option<&CStr>,
+    max_new_tokens: i32,
+    call: ResponseCall<'_>,
+) -> Result<Vec<u8>> {
+    let end_with = end_with.map_or(ptr::null(), CStr::as_ptr);
+    let mut buffer = LlmBuffer::default();
+    let status = call(
+        end_with,
+        max_new_tokens,
+        None,
+        ptr::null_mut(),
+        buffer.as_out(),
+    );
+    Error::from_status(status)?;
+    buffer.into_bytes()
+}
+
+fn response_with_callback(
+    end_with: Option<&CStr>,
+    max_new_tokens: i32,
+    state: &mut OutputCallbackState,
+    call: ResponseCall<'_>,
+) -> Result<()> {
+    let end_with = end_with.map_or(ptr::null(), CStr::as_ptr);
+    let callback = OutputCallbackState::callback();
+    let user_data = state.user_data();
+    let status = call(
+        end_with,
+        max_new_tokens,
+        callback,
+        user_data,
+        ptr::null_mut(),
+    );
+    state.resolve_status(status)
+}
+
+fn message_entries(messages: &ChatMessages) -> (*const ffi::MnnxChatMessage, usize) {
+    let entries = messages.messages();
+    if entries.is_empty() {
+        (ptr::null(), 0)
+    } else {
+        (entries.as_ptr(), entries.len())
+    }
+}
+
+/// Runs `Llm::response(tokens)` and copies the buffered bytes.
+pub(crate) fn llm_response_tokens(
+    llm: NonNull<ffi::MnnxLlm>,
+    tokens: &[i32],
+    end_with: Option<&CStr>,
+    max_new_tokens: i32,
+) -> Result<Vec<u8>> {
+    if tokens.is_empty() {
+        return Err(Error::invalid_argument());
+    }
+    response_buffered(
+        end_with,
+        max_new_tokens,
+        Box::new(move |end_with, max_new_tokens, callback, user_data, out| {
+            // SAFETY: `llm` is live, `tokens` points to `tokens.len()` initialized
+            // token ids during the call, `end_with` is NULL or NUL-terminated, and
+            // `out` is a writable shim byte buffer.
+            unsafe {
+                ffi::mnnx_llm_response_tokens(
+                    llm.as_ptr(),
+                    tokens.as_ptr(),
+                    tokens.len(),
+                    end_with,
+                    max_new_tokens,
+                    callback,
+                    user_data,
+                    out,
+                )
+            }
+        }),
+    )
+}
+
+/// Runs `Llm::response(tokens)` and streams chunks to the callback state.
+pub(crate) fn llm_response_tokens_with_callback(
+    llm: NonNull<ffi::MnnxLlm>,
+    tokens: &[i32],
+    end_with: Option<&CStr>,
+    max_new_tokens: i32,
+    state: &mut OutputCallbackState,
+) -> Result<()> {
+    if tokens.is_empty() {
+        return Err(Error::invalid_argument());
+    }
+    response_with_callback(
+        end_with,
+        max_new_tokens,
+        state,
+        Box::new(move |end_with, max_new_tokens, callback, user_data, _out| {
+            // SAFETY: `llm` is live, `tokens` points to `tokens.len()` initialized
+            // token ids during the call, `end_with` is NULL or NUL-terminated, and
+            // the callback/user-data pair describes `state` for the call.
+            unsafe {
+                ffi::mnnx_llm_response_tokens(
+                    llm.as_ptr(),
+                    tokens.as_ptr(),
+                    tokens.len(),
+                    end_with,
+                    max_new_tokens,
+                    callback,
+                    user_data,
+                    ptr::null_mut(),
+                )
+            }
+        }),
+    )
+}
+
+/// Runs `Llm::response(text)` and copies the buffered bytes.
+pub(crate) fn llm_response_text(
+    llm: NonNull<ffi::MnnxLlm>,
+    text: &CStr,
+    end_with: Option<&CStr>,
+    max_new_tokens: i32,
+) -> Result<Vec<u8>> {
+    response_buffered(
+        end_with,
+        max_new_tokens,
+        Box::new(move |end_with, max_new_tokens, callback, user_data, out| {
+            // SAFETY: `llm` is live, `text` and `end_with` are NULL or
+            // NUL-terminated strings, and `out` is a writable shim byte buffer.
+            unsafe {
+                ffi::mnnx_llm_response_text(
+                    llm.as_ptr(),
+                    text.as_ptr(),
+                    end_with,
+                    max_new_tokens,
+                    callback,
+                    user_data,
+                    out,
+                )
+            }
+        }),
+    )
+}
+
+/// Runs `Llm::response(text)` and streams chunks to the callback state.
+pub(crate) fn llm_response_text_with_callback(
+    llm: NonNull<ffi::MnnxLlm>,
+    text: &CStr,
+    end_with: Option<&CStr>,
+    max_new_tokens: i32,
+    state: &mut OutputCallbackState,
+) -> Result<()> {
+    response_with_callback(
+        end_with,
+        max_new_tokens,
+        state,
+        Box::new(move |end_with, max_new_tokens, callback, user_data, _out| {
+            // SAFETY: `llm` is live, `text` and `end_with` are NUL-terminated
+            // strings when non-NULL, and the callback/user-data pair describes
+            // `state` for the call.
+            unsafe {
+                ffi::mnnx_llm_response_text(
+                    llm.as_ptr(),
+                    text.as_ptr(),
+                    end_with,
+                    max_new_tokens,
+                    callback,
+                    user_data,
+                    ptr::null_mut(),
+                )
+            }
+        }),
+    )
+}
+
+/// Runs `Llm::response(messages)` and copies the buffered bytes.
+pub(crate) fn llm_response_messages(
+    llm: NonNull<ffi::MnnxLlm>,
+    messages: &ChatMessages,
+    end_with: Option<&CStr>,
+    max_new_tokens: i32,
+) -> Result<Vec<u8>> {
+    let (pointer, count) = message_entries(messages);
+    response_buffered(
+        end_with,
+        max_new_tokens,
+        Box::new(move |end_with, max_new_tokens, callback, user_data, out| {
+            // SAFETY: `llm` is live, `(pointer, count)` describes the live message
+            // entries (or NULL/0), `end_with` is NULL or NUL-terminated, and `out`
+            // is a writable shim byte buffer.
+            unsafe {
+                ffi::mnnx_llm_response_messages(
+                    llm.as_ptr(),
+                    pointer,
+                    count,
+                    end_with,
+                    max_new_tokens,
+                    callback,
+                    user_data,
+                    out,
+                )
+            }
+        }),
+    )
+}
+
+/// Runs `Llm::response(messages)` and streams chunks to the callback state.
+pub(crate) fn llm_response_messages_with_callback(
+    llm: NonNull<ffi::MnnxLlm>,
+    messages: &ChatMessages,
+    end_with: Option<&CStr>,
+    max_new_tokens: i32,
+    state: &mut OutputCallbackState,
+) -> Result<()> {
+    let (pointer, count) = message_entries(messages);
+    response_with_callback(
+        end_with,
+        max_new_tokens,
+        state,
+        Box::new(move |end_with, max_new_tokens, callback, user_data, _out| {
+            // SAFETY: `llm` is live, `(pointer, count)` describes the live message
+            // entries (or NULL/0), `end_with` is NULL or NUL-terminated, and the
+            // callback/user-data pair describes `state` for the call.
+            unsafe {
+                ffi::mnnx_llm_response_messages(
+                    llm.as_ptr(),
+                    pointer,
+                    count,
+                    end_with,
+                    max_new_tokens,
+                    callback,
+                    user_data,
+                    ptr::null_mut(),
+                )
+            }
+        }),
+    )
+}
+
+/// Runs `Llm::response(MultimodalPrompt)` and copies the buffered bytes.
+pub(crate) fn llm_response_multimodal(
+    llm: NonNull<ffi::MnnxLlm>,
+    prompt: &ffi::MnnxLlmMediaPrompt,
+    end_with: Option<&CStr>,
+    max_new_tokens: i32,
+) -> Result<Vec<u8>> {
+    response_buffered(
+        end_with,
+        max_new_tokens,
+        Box::new(move |end_with, max_new_tokens, callback, user_data, out| {
+            // SAFETY: `llm` is live, `prompt` and every buffer it references stay
+            // valid for the call, `end_with` is NULL or NUL-terminated, and `out`
+            // is a writable shim byte buffer.
+            unsafe {
+                ffi::mnnx_llm_response_multimodal(
+                    llm.as_ptr(),
+                    ptr::from_ref(prompt),
+                    end_with,
+                    max_new_tokens,
+                    callback,
+                    user_data,
+                    out,
+                )
+            }
+        }),
+    )
+}
+
+/// Runs `Llm::response(MultimodalPrompt)` and streams chunks to the callback.
+pub(crate) fn llm_response_multimodal_with_callback(
+    llm: NonNull<ffi::MnnxLlm>,
+    prompt: &ffi::MnnxLlmMediaPrompt,
+    end_with: Option<&CStr>,
+    max_new_tokens: i32,
+    state: &mut OutputCallbackState,
+) -> Result<()> {
+    response_with_callback(
+        end_with,
+        max_new_tokens,
+        state,
+        Box::new(move |end_with, max_new_tokens, callback, user_data, _out| {
+            // SAFETY: `llm` is live, `prompt` and every buffer it references stay
+            // valid for the call, `end_with` is NULL or NUL-terminated, and the
+            // callback/user-data pair describes `state` for the call.
+            unsafe {
+                ffi::mnnx_llm_response_multimodal(
+                    llm.as_ptr(),
+                    ptr::from_ref(prompt),
+                    end_with,
+                    max_new_tokens,
+                    callback,
+                    user_data,
+                    ptr::null_mut(),
+                )
+            }
+        }),
+    )
+}
+
+/// Forwards MNN's prompt-cache text sync for `messages`.
+pub(crate) fn llm_sync_prompt_cache(
+    llm: NonNull<ffi::MnnxLlm>,
+    messages: &ChatMessages,
+) -> Result<()> {
+    let (pointer, count) = message_entries(messages);
+    // SAFETY: `llm` is live and `(pointer, count)` describes the live message
+    // entries (or NULL/0) for the call.
+    let status = unsafe { ffi::mnnx_llm_sync_prompt_cache(llm.as_ptr(), pointer, count) };
+    Error::from_status(status)
+}
+
+/// Forwards `filename` and `flag` to MNN and returns MNN's existence flag.
+pub(crate) fn llm_set_prefix_cache_file(
+    llm: NonNull<ffi::MnnxLlm>,
+    filename: &CStr,
+    flag: i32,
+) -> Result<bool> {
+    scalar_output(|out| {
+        // SAFETY: `llm` is live, `filename` is NUL-terminated, and `out` is a
+        // writable bool.
+        unsafe { ffi::mnnx_llm_set_prefix_cache_file(llm.as_ptr(), filename.as_ptr(), flag, out) }
+    })
+}
+
 /// Encodes text through MNN's tokenizer.
 pub(crate) fn llm_tokenizer_encode(
     llm: NonNull<ffi::MnnxLlm>,
@@ -281,14 +617,36 @@ pub(crate) fn llm_erase_history(
     Error::from_status(status)
 }
 
-/// Forwards KV cache add/remove counts to MNN.
+/// Forwards KV cache add/remove counts and optional reserve pairs to MNN.
 pub(crate) fn llm_set_kv_cache_info(
     llm: NonNull<ffi::MnnxLlm>,
     add: usize,
     remove: usize,
+    reserve: Option<&[i32]>,
 ) -> Result<()> {
-    // SAFETY: `llm` is a live handle; the shim contains exceptions.
-    let status = unsafe { ffi::mnnx_llm_set_kv_cache_info(llm.as_ptr(), add, remove) };
+    let (reserve_ptr, pair_count) = match reserve {
+        Some(values) => {
+            if values.len() % 2 != 0 {
+                return Err(Error::invalid_argument());
+            }
+            let pairs = values.len() / 2;
+            if pairs > i32::MAX as usize {
+                return Err(Error::invalid_argument());
+            }
+            if pairs == 0 {
+                (ptr::null(), 0)
+            } else {
+                (values.as_ptr(), pairs)
+            }
+        }
+        None => (ptr::null(), 0),
+    };
+    // SAFETY: `llm` is a live handle; `reserve_ptr` points to `2 * pair_count`
+    // initialized values when non-NULL and `pair_count` is non-zero, and the
+    // shim copies the values before returning.
+    let status = unsafe {
+        ffi::mnnx_llm_set_kv_cache_info(llm.as_ptr(), add, remove, reserve_ptr, pair_count)
+    };
     Error::from_status(status)
 }
 

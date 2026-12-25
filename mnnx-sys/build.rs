@@ -38,6 +38,7 @@ const LLM_SHIM_SOURCES: &[&str] = &[
     "mnnx_llm_config.cpp",
     "mnnx_llm_tokenizer.cpp",
     "mnnx_llm_media.cpp",
+    "mnnx_llm_response.cpp",
     "mnnx_llm_engine.cpp",
     "mnnx_llm_var.cpp",
 ];

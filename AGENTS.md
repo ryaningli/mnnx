@@ -11,9 +11,9 @@ open-source software with no dependency on external application crates.
 
 MNN owns every behavior, algorithm, policy, and default. Rust owns
 representation, ownership, lifetimes, error translation, and ergonomic
-chaining. This is a low-level binding library: high-level chat, conversation
-management, streaming, UTF-8 rendering, and generation loops stay in callers
-and examples.
+chaining. This is a low-level binding library: MNN's own `response` methods are
+bound as passthroughs, while conversation orchestration, streaming UI, UTF-8
+rendering, and caller-side loops stay in callers and examples.
 
 MNN-LLM is the feature-gated module `mnnx::llm` (Cargo feature `llm`), not a
 separate crate. The feature gates the Rust module, native MNN-LLM/Omni build
@@ -93,6 +93,14 @@ limited to:
    `PromptAudioPart::file_path`, and PCM samples into a MNN waveform `VARP`.
 5. Tracking the resolved config JSON alongside a loaded `Llm` so `LlmConfig`
    getters, `capabilities()`, and config dumps reflect `set_config` patches.
+6. Adapting MNN `Llm::response` output writes from `std::ostream` to an optional
+   C callback and/or owned output buffer with a custom `std::streambuf`, and
+   clearing `LlmContext::os` after each synchronous response because MNN retains
+   that pointer for later raw generation; MNN still owns template rendering,
+   prompt-cache prefix matching on the chat-messages response overload,
+   generation, and status. Rust trampolines contain callback panics.
+7. Copying `setKVCacheInfo` reserve pairs into stable shim storage because MNN
+   retains the `int*` in `KVMeta` until the next forward/sync.
 
 Anything else requires updating `docs/fidelity-contract.md` first.
 
@@ -277,9 +285,13 @@ The invariants most likely to regress are:
 - **Raw handles, no hidden state.** `Llm` is a thin ownership wrapper over
   MNN's `Llm` object plus its config snapshot and loaded flag. It forwards
   methods directly (`reset`, `generate_init`, `forward`, `sample`, `generate`,
+  `response_*`, `sync_prompt_cache`, `set_prefix_cache_file`,
   `tokenizer_encode`, template, context, history) and adds no sequence state
   machine, counters, sampling, configuration parser, or orchestration loop.
-  `forward` returns MNN's logits `VARP` in `Var`.
+  `forward` returns MNN's logits `VARP` in `Var`. MNN's `Llm::response`
+  prompt-cache prefix matching (chat-messages overload), edited-history reuse,
+  and generation stay inside MNN; `response_*_with_callback` only changes byte
+  delivery.
 - **Sampler patch only.** MNN's sampler is owned by `Llm` and invoked through
   `Llm::sample`/`sample_range`. `SamplerConfig` only collects `Option` fields
   and serializes MNN sampler keys; it must not add defaults, sampling
@@ -288,15 +300,18 @@ The invariants most likely to regress are:
   builders. Emit only set fields, serialize typed patches before raw
   `config_json` overrides in insertion order, reject non-finite floats before
   native calls, and map `Backend::Nn` to `"npu"` and `Backend::CpuExtension`
-  to `"cpu"` for `backend_type`.
+  to `"cpu"` for `backend_type`. Cache keys (`reuse_kv`, `prompt_cache`,
+  `kvcache_mmap`, `prefix_cache_path`, `tmp_path`, `attention_mode`) follow the
+  same omission rule; MNN owns their defaults and runtime capture behavior.
 - **Config snapshot.** `LlmConfig` is a read-only handle over an MNN
   `LlmConfig` snapshot. Loading config for a path follows MNN's resource
   detection, directory-to-`config.json` resolution, and `context_file` merge
-  glue; `Llm::set_config` merges accepted patches into the snapshot so getters,
-  capabilities, and dumps reflect them. Never reimplement configuration
-  loading, merging, aliases, or fallbacks in Rust. Clones share the snapshot
-  through `mnnx_llm_config_retain`; `Llm::config()` shares the loaded engine's
-  snapshot through `mnnx_llm_config_clone`.
+  glue; `Llm::set_config` merges accepted patches into the snapshot so getters
+  (including `prompt_cache`, `kvcache_mmap`, `prefix_cache_path`, `tmp_path`,
+  and `attention_mode`), capabilities, and dumps reflect them. Never
+  reimplement configuration loading, merging, aliases, or fallbacks in Rust.
+  Clones share the snapshot through `mnnx_llm_config_retain`; `Llm::config()`
+  shares the loaded engine's snapshot through `mnnx_llm_config_clone`.
 - **Tokenizer.** `Tokenizer` is an independent MNN tokenizer wrapper with
   `open` (raw file, preserving embedded templates) and `open_model` (MNN config
   plus MNN template setup glue). Encoding/decoding and Jinja rendering call
@@ -309,16 +324,33 @@ The invariants most likely to regress are:
   owns the audio sample rate. Rust and shim validation is limited to null
   pointers, lengths, integer overflow, and finite PCM samples. Video remains
   disabled.
+- **KV cache and prefix cache.** MNN owns prompt-cache prefix matching for
+  `response_messages`, delta prefill, edited-history reuse, and prefix-cache
+  file validation/naming. `response_tokens`/`response_text`/`response_messages`/
+  `response_multimodal` and their `*_with_callback` variants forward MNN
+  `Llm::response`; the non-messages overloads call MNN's token response path and
+  do not take the prompt-cache prefix branch. No Rust prefix matcher, delta
+  calculator, template renderer, or cache-file format.
+  `set_kv_cache_info` passes `(begin, count)` reserve pairs through stable shim
+  storage; `set_prefix_cache_file` forwards MNN's bool result and callers follow
+  MNN's base-prefix prefill-only response sequence before suffix responses.
+  Callers choose `prefix_cache_path`, `tmp_path`, and per-branch filenames and
+  manage disk files themselves. `erase_history` + `response_messages` support in-memory
+  branch rollback; MNN exposes disk prefix cache rather than a generic KV
+  snapshot format.
 - **Context and capabilities.** `LlmContext` snapshots MNN's context under its
   mutex, mapping negative counts to internal errors, negative current tokens to
   `None`, and unknown status values to internal errors. `LlmCapabilities`
   reflects MNN's model config flags. `Stage`, `LlmStatus`, and `LlmContext`
   values follow MNN's enums.
-- **Scope.** No high-level chat, conversation management, streaming callbacks,
-  UTF-8 rendering, or generation loops in the library. `mnnx-cli` is one-shot,
-  uses only public APIs and no `unsafe`, and keeps template usage, media
-  prompt/key handling, stop rules, caller-side UTF-8 decoding, and stats
-  display in the example. `ppocr` uses core public APIs only.
+- **Scope.** No Rust-side high-level chat manager, conversation framework,
+  streaming framework, UTF-8 renderer, or generation loop in the library;
+  MNN's response methods are passed through. `mnnx-cli` uses only public APIs
+  and no `unsafe`, supports one-shot text/media and interactive multi-turn
+  chat (using MNN `response_messages` + `prompt_cache`/KV controls), and keeps
+  template usage, media prompt/key handling, stop rules, caller-side UTF-8
+  decoding, commands, and stats display in the example. `ppocr` uses core
+  public APIs only.
 
 ## Testing and Quality
 

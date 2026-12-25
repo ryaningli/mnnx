@@ -35,6 +35,9 @@ struct MnnxLlm {
     MNN::Transformer::Llm* llm = nullptr;
     std::shared_ptr<MnnxConfigSnapshot> config;
     bool loaded = false;
+    /* Stable copy of `setKVCacheInfo` reserve pairs; MNN retains the pointer
+     * in its KV metadata until the next forward/sync call. */
+    std::vector<int> kv_reserve;
 };
 
 struct MnnxLlmConfig {
@@ -70,6 +73,10 @@ void mnnx_internal_apply_config_to_tokenizer(
     const std::shared_ptr<MNN::Transformer::LlmConfig>& config,
     MNN::Transformer::Tokenizer* tokenizer);
 std::string mnnx_internal_normalize_token_bytes(std::string word);
+MnnxStatus mnnx_internal_validate_prompt(const MnnxLlmMediaPrompt& prompt);
+MnnxStatus mnnx_internal_materialize_prompt(
+    const MnnxLlmMediaPrompt& prompt,
+    MNN::Transformer::MultimodalPrompt& out);
 
 inline MnnxStatus mnnx_internal_require_llm(const MnnxLlm* llm,
                                             bool require_loaded) {

@@ -48,6 +48,12 @@ impl JsonObject {
         self.buffer.push_str(&value.to_string());
     }
 
+    /// Writes a boolean field.
+    pub(crate) fn bool(&mut self, key: &str, value: bool) {
+        self.key(key);
+        self.buffer.push_str(if value { "true" } else { "false" });
+    }
+
     /// Writes a float field.
     ///
     /// # Errors
@@ -142,11 +148,13 @@ mod tests {
         let mut object = JsonObject::new();
         object.string("name", "value");
         object.int("count", 7);
+        object.bool("enabled", true);
+        object.bool("disabled", false);
         object.float("ratio", 0.75).unwrap();
         assert!(!object.is_empty());
         assert_eq!(
             object.finish(),
-            r#"{"name":"value","count":7,"ratio":0.75}"#
+            r#"{"name":"value","count":7,"enabled":true,"disabled":false,"ratio":0.75}"#
         );
     }
 

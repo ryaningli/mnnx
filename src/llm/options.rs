@@ -147,6 +147,12 @@ pub struct LlmOptions {
     precision: Option<Precision>,
     power: Option<Power>,
     memory: Option<Memory>,
+    reuse_kv: Option<bool>,
+    prompt_cache: Option<bool>,
+    kvcache_mmap: Option<bool>,
+    prefix_cache_path: Option<String>,
+    tmp_path: Option<String>,
+    attention_mode: Option<i32>,
     media_runtime: Option<MediaRuntimeOptions>,
     sampler: Option<SamplerConfig>,
     config_json: Vec<String>,
@@ -194,6 +200,63 @@ impl LlmOptions {
     /// Sets the MNN `memory` key.
     pub fn with_memory(mut self, memory: Memory) -> Self {
         self.memory = Some(memory);
+        self
+    }
+
+    /// Sets the MNN `reuse_kv` key.
+    ///
+    /// Controls whether MNN keeps KV state across generation calls. Unset
+    /// leaves MNN's default in effect.
+    pub fn with_reuse_kv(mut self, reuse_kv: bool) -> Self {
+        self.reuse_kv = Some(reuse_kv);
+        self
+    }
+
+    /// Sets the MNN `prompt_cache` key.
+    ///
+    /// Enables MNN's prompt-cache prefix matching and delta prefill for
+    /// [`Llm::response_messages`](super::Llm::response_messages). Unset leaves
+    /// MNN's default in effect.
+    pub fn with_prompt_cache(mut self, prompt_cache: bool) -> Self {
+        self.prompt_cache = Some(prompt_cache);
+        self
+    }
+
+    /// Sets the MNN `kvcache_mmap` key.
+    ///
+    /// Enables MNN's disk-backed KV cache and is required by
+    /// [`Llm::set_prefix_cache_file`](super::Llm::set_prefix_cache_file). MNN
+    /// captures this during runtime setup, so set it before load.
+    pub fn with_kvcache_mmap(mut self, kvcache_mmap: bool) -> Self {
+        self.kvcache_mmap = Some(kvcache_mmap);
+        self
+    }
+
+    /// Sets the MNN `prefix_cache_path` key.
+    ///
+    /// MNN manages prefix file naming under this directory
+    /// (`<prefix_cache_path>/<filename>_<layer>...`) and captures the path
+    /// during runtime setup at load. The caller owns the directory and file
+    /// lifecycle.
+    pub fn with_prefix_cache_path(mut self, prefix_cache_path: impl Into<String>) -> Self {
+        self.prefix_cache_path = Some(prefix_cache_path.into());
+        self
+    }
+
+    /// Sets the MNN `tmp_path` key.
+    ///
+    /// MNN uses this directory for disk cache files and captures it during
+    /// runtime setup at load.
+    pub fn with_tmp_path(mut self, tmp_path: impl Into<String>) -> Self {
+        self.tmp_path = Some(tmp_path.into());
+        self
+    }
+
+    /// Sets the MNN `attention_mode` key.
+    ///
+    /// Unset leaves MNN's default and any MNN-derived attention mode in effect.
+    pub fn with_attention_mode(mut self, attention_mode: i32) -> Self {
+        self.attention_mode = Some(attention_mode);
         self
     }
 
@@ -246,6 +309,36 @@ impl LlmOptions {
         self.memory
     }
 
+    /// Returns the configured `reuse_kv` value.
+    pub fn reuse_kv(&self) -> Option<bool> {
+        self.reuse_kv
+    }
+
+    /// Returns the configured `prompt_cache` value.
+    pub fn prompt_cache(&self) -> Option<bool> {
+        self.prompt_cache
+    }
+
+    /// Returns the configured `kvcache_mmap` value.
+    pub fn kvcache_mmap(&self) -> Option<bool> {
+        self.kvcache_mmap
+    }
+
+    /// Returns the configured `prefix_cache_path` value.
+    pub fn prefix_cache_path(&self) -> Option<&str> {
+        self.prefix_cache_path.as_deref()
+    }
+
+    /// Returns the configured `tmp_path` value.
+    pub fn tmp_path(&self) -> Option<&str> {
+        self.tmp_path.as_deref()
+    }
+
+    /// Returns the configured `attention_mode` value.
+    pub fn attention_mode(&self) -> Option<i32> {
+        self.attention_mode
+    }
+
     /// Returns the configured media-runtime patch.
     pub fn media_runtime(&self) -> Option<&MediaRuntimeOptions> {
         self.media_runtime.as_ref()
@@ -277,6 +370,24 @@ impl LlmOptions {
             self.power,
             self.memory,
         )?;
+        if let Some(reuse_kv) = self.reuse_kv {
+            object.bool("reuse_kv", reuse_kv);
+        }
+        if let Some(prompt_cache) = self.prompt_cache {
+            object.bool("prompt_cache", prompt_cache);
+        }
+        if let Some(kvcache_mmap) = self.kvcache_mmap {
+            object.bool("kvcache_mmap", kvcache_mmap);
+        }
+        if let Some(prefix_cache_path) = &self.prefix_cache_path {
+            object.string("prefix_cache_path", prefix_cache_path);
+        }
+        if let Some(tmp_path) = &self.tmp_path {
+            object.string("tmp_path", tmp_path);
+        }
+        if let Some(attention_mode) = self.attention_mode {
+            object.int("attention_mode", i64::from(attention_mode));
+        }
         if let Some(media_runtime) = &self.media_runtime {
             let mut nested = JsonObject::new();
             write_runtime_fields(
@@ -370,10 +481,84 @@ mod tests {
                 LlmOptions::new().with_memory(Memory::Low),
                 r#"{"memory":"low"}"#,
             ),
+            (
+                LlmOptions::new().with_reuse_kv(true),
+                r#"{"reuse_kv":true}"#,
+            ),
+            (
+                LlmOptions::new().with_prompt_cache(false),
+                r#"{"prompt_cache":false}"#,
+            ),
+            (
+                LlmOptions::new().with_kvcache_mmap(true),
+                r#"{"kvcache_mmap":true}"#,
+            ),
+            (
+                LlmOptions::new().with_prefix_cache_path("prefixcache"),
+                r#"{"prefix_cache_path":"prefixcache"}"#,
+            ),
+            (
+                LlmOptions::new().with_tmp_path("tmp"),
+                r#"{"tmp_path":"tmp"}"#,
+            ),
+            (
+                LlmOptions::new().with_attention_mode(10),
+                r#"{"attention_mode":10}"#,
+            ),
         ];
         for (options, expected) in cases {
             assert_eq!(patches(&options), vec![expected.to_string()]);
         }
+    }
+
+    #[test]
+    fn cache_option_fields_preserve_order_and_unset_fields() {
+        let options = LlmOptions::new()
+            .with_reuse_kv(true)
+            .with_prompt_cache(true)
+            .with_kvcache_mmap(true)
+            .with_prefix_cache_path("prefixcache")
+            .with_tmp_path("tmp")
+            .with_attention_mode(10);
+        assert_eq!(
+            patches(&options),
+            vec![
+                r#"{"reuse_kv":true,"prompt_cache":true,"kvcache_mmap":true,"prefix_cache_path":"prefixcache","tmp_path":"tmp","attention_mode":10}"#
+                    .to_string()
+            ]
+        );
+        assert_eq!(options.reuse_kv(), Some(true));
+        assert_eq!(options.prompt_cache(), Some(true));
+        assert_eq!(options.kvcache_mmap(), Some(true));
+        assert_eq!(options.prefix_cache_path(), Some("prefixcache"));
+        assert_eq!(options.tmp_path(), Some("tmp"));
+        assert_eq!(options.attention_mode(), Some(10));
+
+        let partial = LlmOptions::new()
+            .with_prefix_cache_path("escaped\"path\n")
+            .with_attention_mode(-1);
+        assert_eq!(
+            patches(&partial),
+            vec![r#"{"prefix_cache_path":"escaped\"path\n","attention_mode":-1}"#.to_string()]
+        );
+        assert_eq!(partial.reuse_kv(), None);
+        assert_eq!(partial.prompt_cache(), None);
+        assert_eq!(partial.kvcache_mmap(), None);
+        assert_eq!(partial.prefix_cache_path(), Some("escaped\"path\n"));
+        assert_eq!(partial.tmp_path(), None);
+        assert_eq!(partial.attention_mode(), Some(-1));
+
+        let ordered = LlmOptions::new()
+            .with_memory(Memory::Low)
+            .with_reuse_kv(true)
+            .with_media_runtime(MediaRuntimeOptions::new())
+            .with_sampler(SamplerConfig::greedy());
+        assert_eq!(
+            patches(&ordered),
+            vec![
+                r#"{"memory":"low","reuse_kv":true,"mllm":{},"sampler_type":"greedy"}"#.to_string()
+            ]
+        );
     }
 
     #[test]

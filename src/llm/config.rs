@@ -207,6 +207,31 @@ impl LlmConfig {
     pub fn reuse_kv(&self) -> Result<bool> {
         ffi::config_reuse_kv(self.raw)
     }
+
+    /// Returns MNN's prompt-cache flag.
+    pub fn prompt_cache(&self) -> Result<bool> {
+        ffi::config_prompt_cache(self.raw)
+    }
+
+    /// Returns MNN's `kvcache_mmap` flag.
+    pub fn kvcache_mmap(&self) -> Result<bool> {
+        ffi::config_kvcache_mmap(self.raw)
+    }
+
+    /// Returns MNN's prefix-cache directory (`prefix_cache_path`).
+    pub fn prefix_cache_path(&self) -> Result<String> {
+        ffi::config_prefix_cache_path(self.raw)
+    }
+
+    /// Returns MNN's temporary cache directory (`tmp_path`).
+    pub fn tmp_path(&self) -> Result<String> {
+        ffi::config_tmp_path(self.raw)
+    }
+
+    /// Returns MNN's attention mode value.
+    pub fn attention_mode(&self) -> Result<i32> {
+        ffi::config_attention_mode(self.raw)
+    }
 }
 
 #[cfg(test)]
@@ -254,7 +279,12 @@ mod tests {
                 "system_prompt": "hello",
                 "temperature": 0.75,
                 "top_k": 12,
-                "is_visual": true
+                "is_visual": true,
+                "prompt_cache": true,
+                "kvcache_mmap": true,
+                "prefix_cache_path": "custom_prefix",
+                "tmp_path": "custom_tmp",
+                "attention_mode": 10
             }"#,
         )
         .expect("config.json must be writable");
@@ -271,6 +301,13 @@ mod tests {
         assert!(config.is_visual().unwrap());
         assert!(!config.is_audio().unwrap());
         assert!(!config.has_talker().unwrap());
+        for handle in [&config, &clone] {
+            assert!(handle.prompt_cache().unwrap());
+            assert!(handle.kvcache_mmap().unwrap());
+            assert_eq!(handle.prefix_cache_path().unwrap(), "custom_prefix");
+            assert_eq!(handle.tmp_path().unwrap(), "custom_tmp");
+            assert_eq!(handle.attention_mode().unwrap(), 10);
+        }
 
         let dump = config.dump_json().unwrap();
         assert!(dump.contains("\"system_prompt\":\"hello\""), "{dump}");

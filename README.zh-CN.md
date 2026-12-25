@@ -13,7 +13,8 @@ Rust 绑定。
 - **核心推理**（默认构建）：`Interpreter`、`Session`、`HostTensor`、类型化
   输入/输出、resize、算子回调和 session 统计。
 - **LLM**（`llm` feature）：`mnnx::llm` 下的 `Llm`、`LlmConfig`、
-  `Tokenizer`、`LlmOptions`、`SamplerConfig`、媒体 prompt 和 `Var`。
+  `Tokenizer`、`LlmOptions`、`SamplerConfig`、媒体 prompt 和 `Var`，包含 MNN
+  的 `response` 方法、prompt/KV 缓存控制与磁盘 prefix cache 接口。
 
 ## 安装
 
@@ -97,6 +98,34 @@ fn main() -> mnnx::Result<()> {
 使用 `reset`、`generate_init`、`forward`、`sample`、`is_stop` 和
 `tokenizer_decode` 逐步驱动 token，或直接调用 `Llm::generate`。
 
+多轮对话可以交给 MNN 的 `response` 处理模板渲染、prompt cache 前缀匹配和
+生成，Rust 只维护消息列表和输出回调：
+
+```rust
+use mnnx::llm::{ChatMessage, Llm, LlmOptions};
+
+fn chat(model: &str) -> mnnx::Result<()> {
+    let mut llm = Llm::open(
+        model,
+        &LlmOptions::new().with_prompt_cache(true).with_reuse_kv(true),
+    )?;
+    let mut messages = vec![ChatMessage::new("user", "Hello")];
+    let reply = llm.response_messages(&messages, Some(""), Some(128))?;
+    let assistant = String::from_utf8_lossy(&reply).into_owned();
+    println!("{assistant}");
+    messages.push(ChatMessage::new("assistant", assistant));
+    messages.push(ChatMessage::new("user", "Again"));
+    let _ = llm.response_messages(&messages, Some(""), Some(128))?;
+    Ok(())
+}
+```
+
+`Llm::set_prefix_cache_file` 暴露 MNN 的磁盘前缀缓存文件（位于配置的
+`prefix_cache_path`，要求 `kvcache_mmap=true`），目录和文件生命周期由调用方
+自行管理，并遵循 MNN 的前缀缓存调用顺序（先对缓存的基础前缀做一次
+`max_new_tokens=0` 的 prefill-only response，再发后续 suffix response）。
+`Llm::erase_history` 与 `Llm::set_kv_cache_info` 暴露 MNN 的历史/KV 回滚能力。
+
 ## 示例
 
 ```bash
@@ -106,11 +135,23 @@ cargo run -p mnnx --example ppocr -- /path/to/line.jpg \
   --rec-model /path/to/rec.mnn --dict /path/to/dict.txt
 cargo run -p mnnx --example mnnx-cli --features llm -- \
   /path/to/model --prompt "Hello" --greedy
+cargo run -p mnnx --example mnnx-cli --features llm -- \
+  /path/to/model --show-stats
 ```
 
 - `ppocr` —— 使用核心推理运行 PP-OCR 文本检测与识别；省略 `--det-model`
   时将整张图片作为单行识别。
-- `mnnx-cli` —— 一次性文本、视觉或音频 prompt，并显式驱动 LLM token 循环。
+- `mnnx-cli` —— 不带 `--prompt`/媒体参数时进入交互式多轮对话，流式输出并
+  复用 MNN prompt/KV cache，支持 `/help`、`/stats`、`/reset`、`/regen`、
+  `/exit`；`--show-stats` 每轮打印带缓存信息的 prefill/decode 统计。
+  stats 中 `effective` prompt 速度按（cached + eval）token / 本轮 prefill
+  时间计算，因此缓存命中时会提高；`eval` 是实际 prefill 的 token 速度。
+  `/stats` 即使未传 `--show-stats` 也会打印上一轮统计。`--prompt` 不带 `-i`
+  以及媒体输入仍为一次性模式。缓存参数包括
+  `--prompt-cache`/`--no-prompt-cache`、`--reuse-kv`/`--no-reuse-kv`
+  （交互/response 模式）、`--kvcache-mmap`、`--prefix-cache-dir`、
+  `--tmp-path` 和 `--attention-mode`；一次性模式会拒绝仅用于 response 的
+  prompt-cache/reuse-kv 参数。
 
 ## 基准测试
 

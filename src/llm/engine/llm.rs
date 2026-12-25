@@ -6,6 +6,7 @@
 //! converts strings and token slices, checks status codes, and releases the
 //! handle on drop.
 
+use std::ffi::CStr;
 use std::fmt;
 use std::path::Path;
 use std::ptr::NonNull;
@@ -57,6 +58,42 @@ impl Drop for Llm {
 
 fn token_ids_to_raw(tokens: &[TokenId]) -> Vec<i32> {
     tokens.iter().map(|token| token.get()).collect()
+}
+
+fn max_new_tokens_arg(max_new_tokens: Option<usize>) -> Result<i32> {
+    match max_new_tokens {
+        Some(value) => i32::try_from(value).map_err(|_| Error::invalid_argument()),
+        None => Ok(-1),
+    }
+}
+
+fn run_response_buffered(
+    end_with: Option<&str>,
+    max_new_tokens: Option<usize>,
+    call: impl FnOnce(Option<&CStr>, i32) -> Result<Vec<u8>>,
+) -> Result<Vec<u8>> {
+    let end_with = end_with.map(ffi::c_string).transpose()?;
+    let max_new_tokens = max_new_tokens_arg(max_new_tokens)?;
+    call(end_with.as_deref(), max_new_tokens)
+}
+
+fn run_response_callback<F>(
+    end_with: Option<&str>,
+    max_new_tokens: Option<usize>,
+    mut on_output: F,
+    call: impl FnOnce(Option<&CStr>, i32, &mut ffi::OutputCallbackState) -> Result<()>,
+) -> Result<()>
+where
+    F: FnMut(&[u8]),
+{
+    let end_with = end_with.map(ffi::c_string).transpose()?;
+    let max_new_tokens = max_new_tokens_arg(max_new_tokens)?;
+    let mut callback = |chunk: &[u8]| {
+        on_output(chunk);
+        true
+    };
+    let mut state = ffi::OutputCallbackState::new(&mut callback);
+    call(end_with.as_deref(), max_new_tokens, &mut state)
 }
 
 /// Applies prepared patches in order, loads the handle, and destroys it if any
@@ -256,6 +293,357 @@ impl Llm {
         ffi::llm_generate(self.raw, &raw_tokens, max_new_tokens)
     }
 
+    /// Runs MNN's `Llm::response` for pre-encoded `tokens` and returns the raw
+    /// output bytes.
+    ///
+    /// MNN owns tokenization state, history rollback, generation, and terminal
+    /// status; this overload calls MNN's token response path and does not use
+    /// `response_messages`' prompt-cache prefix matching. `end_with == None`
+    /// leaves MNN's default `"\n"`; `Some("")` suppresses the extra newline.
+    /// `max_new_tokens == Some(0)` performs MNN's prefill-only response.
+    ///
+    /// # Errors
+    ///
+    /// Returns an invalid-argument error for an empty `tokens` slice, a
+    /// negative or out-of-vocabulary token id, a NUL in `end_with`, or a
+    /// `max_new_tokens` value outside MNN's `i32` range, or an MNN or shim
+    /// error when MNN ends the response in an error status.
+    pub fn response_tokens(
+        &mut self,
+        tokens: &[TokenId],
+        end_with: Option<&str>,
+        max_new_tokens: Option<usize>,
+    ) -> Result<Vec<u8>> {
+        let raw_tokens = token_ids_to_raw(tokens);
+        run_response_buffered(end_with, max_new_tokens, |end_with, max_new_tokens| {
+            ffi::llm_response_tokens(self.raw, &raw_tokens, end_with, max_new_tokens)
+        })
+    }
+
+    /// Runs MNN's `Llm::response` for pre-encoded `tokens` and streams raw
+    /// output bytes to `on_output`.
+    ///
+    /// MNN owns tokenization state, history rollback, generation, and terminal
+    /// status; this overload calls MNN's token response path and does not use
+    /// `response_messages`' prompt-cache prefix matching. The callback receives
+    /// raw bytes in MNN write order and may split UTF-8 sequences. A panic in
+    /// `on_output` is caught before crossing the FFI boundary, stops further
+    /// callback invocations, and is resumed after the MNN call returns;
+    /// `end_with` and `max_new_tokens` follow [`Llm::response_tokens`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an invalid-argument error for an empty `tokens` slice, a
+    /// negative or out-of-vocabulary token id, a NUL in `end_with`, or a
+    /// `max_new_tokens` value outside MNN's `i32` range, or an MNN or shim
+    /// error when MNN ends the response in an error status.
+    ///
+    /// # Panics
+    ///
+    /// Resumes the first panic raised by `on_output` after the MNN call
+    /// completes.
+    pub fn response_tokens_with_callback<F>(
+        &mut self,
+        tokens: &[TokenId],
+        end_with: Option<&str>,
+        max_new_tokens: Option<usize>,
+        on_output: F,
+    ) -> Result<()>
+    where
+        F: FnMut(&[u8]),
+    {
+        let raw_tokens = token_ids_to_raw(tokens);
+        run_response_callback(
+            end_with,
+            max_new_tokens,
+            on_output,
+            |end_with, max_new_tokens, state| {
+                ffi::llm_response_tokens_with_callback(
+                    self.raw,
+                    &raw_tokens,
+                    end_with,
+                    max_new_tokens,
+                    state,
+                )
+            },
+        )
+    }
+
+    /// Runs MNN's `Llm::response` for `text` and returns the raw output bytes.
+    ///
+    /// MNN owns chat-template application, tokenization, history rollback,
+    /// generation, and terminal status; this overload calls MNN's token
+    /// response path and does not use `response_messages`' prompt-cache prefix
+    /// matching. Empty text is forwarded so MNN applies its own error handling.
+    /// `end_with == None` leaves MNN's default `"\n"`; `Some("")` suppresses the
+    /// extra newline.
+    ///
+    /// # Errors
+    ///
+    /// Returns an invalid-argument error for a NUL in `text`, `end_with`, or a
+    /// `max_new_tokens` value outside MNN's `i32` range, or an MNN or shim
+    /// error when the response fails.
+    pub fn response_text(
+        &mut self,
+        text: &str,
+        end_with: Option<&str>,
+        max_new_tokens: Option<usize>,
+    ) -> Result<Vec<u8>> {
+        let text = ffi::c_string(text)?;
+        run_response_buffered(end_with, max_new_tokens, |end_with, max_new_tokens| {
+            ffi::llm_response_text(self.raw, text.as_c_str(), end_with, max_new_tokens)
+        })
+    }
+
+    /// Runs MNN's `Llm::response` for `text` and streams raw output bytes to
+    /// `on_output`.
+    ///
+    /// MNN owns chat-template application, tokenization, history rollback,
+    /// generation, and terminal status; this overload calls MNN's token
+    /// response path and does not use `response_messages`' prompt-cache prefix
+    /// matching. The callback receives raw bytes in MNN write order; a panic is
+    /// contained and resumed after the MNN call. `end_with` and
+    /// `max_new_tokens` follow [`Llm::response_text`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an invalid-argument error for a NUL in `text`, `end_with`, or a
+    /// `max_new_tokens` value outside MNN's `i32` range, or an MNN or shim
+    /// error when the response fails.
+    ///
+    /// # Panics
+    ///
+    /// Resumes the first panic raised by `on_output` after the MNN call
+    /// completes.
+    pub fn response_text_with_callback<F>(
+        &mut self,
+        text: &str,
+        end_with: Option<&str>,
+        max_new_tokens: Option<usize>,
+        on_output: F,
+    ) -> Result<()>
+    where
+        F: FnMut(&[u8]),
+    {
+        let text = ffi::c_string(text)?;
+        run_response_callback(
+            end_with,
+            max_new_tokens,
+            on_output,
+            |end_with, max_new_tokens, state| {
+                ffi::llm_response_text_with_callback(
+                    self.raw,
+                    text.as_c_str(),
+                    end_with,
+                    max_new_tokens,
+                    state,
+                )
+            },
+        )
+    }
+
+    /// Runs MNN's `Llm::response` for chat `messages` and returns the raw
+    /// output bytes.
+    ///
+    /// MNN owns template rendering, prompt-cache prefix matching and delta
+    /// prefill, history rollback, generation, and terminal status; this overload
+    /// is the one where MNN applies its prompt-cache prefix matching. Empty
+    /// `messages` are forwarded (MNN no-ops when loaded). `end_with == None`
+    /// passes NULL to MNN: the non-delta path defaults to `"\n"`, while MNN's
+    /// prompt-cache delta path retains the previous `LlmContext::end_with`
+    /// (which can be empty). `Some("")` suppresses the newline.
+    ///
+    /// # Errors
+    ///
+    /// Returns an invalid-argument error for a NUL in any role, content, or
+    /// `end_with`, or a `max_new_tokens` value outside MNN's `i32` range, or an
+    /// MNN or shim error when the response fails.
+    pub fn response_messages(
+        &mut self,
+        messages: &[ChatMessage],
+        end_with: Option<&str>,
+        max_new_tokens: Option<usize>,
+    ) -> Result<Vec<u8>> {
+        let prepared = ffi::ChatMessages::new(
+            messages
+                .iter()
+                .map(|message| (message.role(), message.content())),
+        )?;
+        run_response_buffered(end_with, max_new_tokens, |end_with, max_new_tokens| {
+            ffi::llm_response_messages(self.raw, &prepared, end_with, max_new_tokens)
+        })
+    }
+
+    /// Runs MNN's `Llm::response` for chat `messages` and streams raw output
+    /// bytes to `on_output`.
+    ///
+    /// MNN owns template rendering, prompt-cache prefix matching and delta
+    /// prefill, history rollback, generation, and terminal status; this overload
+    /// is the one where MNN applies its prompt-cache prefix matching. The
+    /// callback receives raw bytes in MNN write order; a panic is contained and
+    /// resumed after the MNN call. `end_with` and `max_new_tokens` follow
+    /// [`Llm::response_messages`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an invalid-argument error for a NUL in any role, content, or
+    /// `end_with`, or a `max_new_tokens` value outside MNN's `i32` range, or an
+    /// MNN or shim error when the response fails.
+    ///
+    /// # Panics
+    ///
+    /// Resumes the first panic raised by `on_output` after the MNN call
+    /// completes.
+    pub fn response_messages_with_callback<F>(
+        &mut self,
+        messages: &[ChatMessage],
+        end_with: Option<&str>,
+        max_new_tokens: Option<usize>,
+        on_output: F,
+    ) -> Result<()>
+    where
+        F: FnMut(&[u8]),
+    {
+        let prepared = ffi::ChatMessages::new(
+            messages
+                .iter()
+                .map(|message| (message.role(), message.content())),
+        )?;
+        run_response_callback(
+            end_with,
+            max_new_tokens,
+            on_output,
+            |end_with, max_new_tokens, state| {
+                ffi::llm_response_messages_with_callback(
+                    self.raw,
+                    &prepared,
+                    end_with,
+                    max_new_tokens,
+                    state,
+                )
+            },
+        )
+    }
+
+    /// Runs MNN's `Llm::response` for a multimodal `prompt` and returns the raw
+    /// output bytes.
+    ///
+    /// MNN owns multimodal template policy, media decoding, marker matching,
+    /// history rollback, and generation. This overload calls MNN's token
+    /// response path and does not use `response_messages`' prompt-cache prefix
+    /// matching. Media validation is structural/range only.
+    /// `end_with == None` leaves MNN's default `"\n"`; `Some("")` suppresses the
+    /// extra newline.
+    ///
+    /// # Errors
+    ///
+    /// Returns an invalid-argument error for a NUL in the template or a media
+    /// key, a NUL in `end_with`, or a `max_new_tokens` value outside MNN's
+    /// `i32` range, or an MNN or shim media/response error when materialization
+    /// or generation fails.
+    pub fn response_multimodal(
+        &mut self,
+        prompt: &MediaPrompt,
+        end_with: Option<&str>,
+        max_new_tokens: Option<usize>,
+    ) -> Result<Vec<u8>> {
+        let prepared = prompt.prepare()?;
+        let raw_prompt = prepared.raw();
+        run_response_buffered(end_with, max_new_tokens, |end_with, max_new_tokens| {
+            ffi::llm_response_multimodal(self.raw, &raw_prompt, end_with, max_new_tokens)
+        })
+    }
+
+    /// Runs MNN's `Llm::response` for a multimodal `prompt` and streams raw
+    /// output bytes to `on_output`.
+    ///
+    /// MNN owns multimodal template policy, media decoding, marker matching,
+    /// history rollback, and generation. This overload calls MNN's token
+    /// response path and does not use `response_messages`' prompt-cache prefix
+    /// matching. The callback receives raw bytes in MNN write order; a panic is
+    /// contained and resumed after the MNN call. `end_with` and
+    /// `max_new_tokens` follow [`Llm::response_multimodal`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an invalid-argument error for a NUL in the template or a media
+    /// key, a NUL in `end_with`, or a `max_new_tokens` value outside MNN's
+    /// `i32` range, or an MNN or shim media/response error when materialization
+    /// or generation fails.
+    ///
+    /// # Panics
+    ///
+    /// Resumes the first panic raised by `on_output` after the MNN call
+    /// completes.
+    pub fn response_multimodal_with_callback<F>(
+        &mut self,
+        prompt: &MediaPrompt,
+        end_with: Option<&str>,
+        max_new_tokens: Option<usize>,
+        on_output: F,
+    ) -> Result<()>
+    where
+        F: FnMut(&[u8]),
+    {
+        let prepared = prompt.prepare()?;
+        let raw_prompt = prepared.raw();
+        run_response_callback(
+            end_with,
+            max_new_tokens,
+            on_output,
+            |end_with, max_new_tokens, state| {
+                ffi::llm_response_multimodal_with_callback(
+                    self.raw,
+                    &raw_prompt,
+                    end_with,
+                    max_new_tokens,
+                    state,
+                )
+            },
+        )
+    }
+
+    /// Forwards MNN's prompt-cache text sync for `messages`.
+    ///
+    /// Useful after post-processing an assistant reply so MNN's cached prompt
+    /// text matches the conversation content used on the next turn.
+    ///
+    /// # Errors
+    ///
+    /// Returns an invalid-argument error when a role or content contains an
+    /// interior NUL, or an MNN or shim error when MNN ends in an error status.
+    pub fn sync_prompt_cache(&mut self, messages: &[ChatMessage]) -> Result<()> {
+        let prepared = ffi::ChatMessages::new(
+            messages
+                .iter()
+                .map(|message| (message.role(), message.content())),
+        )?;
+        ffi::llm_sync_prompt_cache(self.raw, &prepared)
+    }
+
+    /// Selects an MNN prefix cache file under `prefix_cache_path`.
+    ///
+    /// MNN requires `kvcache_mmap=true`, uses
+    /// `<prefix_cache_path>/<filename>_<layer>...` for its files, and returns
+    /// whether a valid cache file already exists. A `false` result is not an
+    /// error. `flag` is forwarded unchanged (`0` for MNN's default). The caller
+    /// owns the directory, per-branch filenames, and disk lifecycle.
+    ///
+    /// MNN owns the prefix-cache protocol. Callers must follow MNN's sequence:
+    /// a prefill-only response (`max_new_tokens == Some(0)`) for the cached base
+    /// prefix before suffix responses. Calling a normal response directly when
+    /// a valid cache file exists is not a supported MNN sequence.
+    ///
+    /// # Errors
+    ///
+    /// Returns an invalid-argument error when `filename` contains an interior
+    /// NUL, or an MNN or shim error when the model is not loaded or the call
+    /// fails.
+    pub fn set_prefix_cache_file(&mut self, filename: &str, flag: i32) -> Result<bool> {
+        let filename = ffi::c_string(filename)?;
+        ffi::llm_set_prefix_cache_file(self.raw, filename.as_c_str(), flag)
+    }
+
     /// Queries whether `token` is a stop token.
     ///
     /// # Errors
@@ -404,13 +792,25 @@ impl Llm {
         ffi::llm_erase_history(self.raw, begin, end)
     }
 
-    /// Forwards KV-cache `add`/`remove` counts to MNN.
+    /// Forwards KV-cache `add`/`remove` counts and reserve pairs to MNN.
+    ///
+    /// `reserve` holds MNN `(begin, count)` pairs flattened as `[begin, count,
+    /// ...]`; `None` or an empty slice passes NULL/0. The shim copies the paired
+    /// values into stable storage because MNN retains the `int*` pointer in its
+    /// KV metadata until the next forward/sync call.
     ///
     /// # Errors
     ///
-    /// Returns an MNN or shim error when the update fails.
-    pub fn set_kv_cache_info(&mut self, add: usize, remove: usize) -> Result<()> {
-        ffi::llm_set_kv_cache_info(self.raw, add, remove)
+    /// Returns an invalid-argument error when `reserve` has an odd length or a
+    /// pair count outside MNN's `i32` range, or an MNN or shim error when the
+    /// model is not loaded or the update fails.
+    pub fn set_kv_cache_info(
+        &mut self,
+        add: usize,
+        remove: usize,
+        reserve: Option<&[i32]>,
+    ) -> Result<()> {
+        ffi::llm_set_kv_cache_info(self.raw, add, remove, reserve)
     }
 
     /// Switches MNN's execution stage between prefill and decode.
@@ -580,6 +980,25 @@ mod tests {
             LlmOptions::new().with_sampler(SamplerConfig::new().with_temperature(f32::NAN));
         let error = Llm::open("/definitely/missing/model", &options)
             .expect_err("non-finite option must fail before create");
+        assert_eq!(error.kind(), ErrorKind::InvalidArgument);
+        assert_eq!(error.raw_code(), -1);
+    }
+
+    #[test]
+    fn max_new_tokens_arg_maps_none_and_validates_range() {
+        assert_eq!(max_new_tokens_arg(None).unwrap(), -1);
+        assert_eq!(max_new_tokens_arg(Some(0)).unwrap(), 0);
+        assert_eq!(max_new_tokens_arg(Some(17)).unwrap(), 17);
+        assert_eq!(
+            max_new_tokens_arg(Some(i32::MAX as usize)).unwrap(),
+            i32::MAX
+        );
+
+        let error = max_new_tokens_arg(Some(i32::MAX as usize + 1))
+            .expect_err("i32 overflow must be rejected");
+        assert_eq!(error.kind(), ErrorKind::InvalidArgument);
+        assert_eq!(error.raw_code(), -1);
+        let error = max_new_tokens_arg(Some(usize::MAX)).expect_err("usize::MAX must be rejected");
         assert_eq!(error.kind(), ErrorKind::InvalidArgument);
         assert_eq!(error.raw_code(), -1);
     }

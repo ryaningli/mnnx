@@ -278,6 +278,16 @@ MnnxStatus materialize_prompt(const MnnxLlmMediaPrompt& prompt,
 
 } // namespace
 
+MnnxStatus mnnx_internal_validate_prompt(const MnnxLlmMediaPrompt& prompt) {
+    return validate_prompt(prompt);
+}
+
+MnnxStatus mnnx_internal_materialize_prompt(
+    const MnnxLlmMediaPrompt& prompt,
+    MNN::Transformer::MultimodalPrompt& out) {
+    return materialize_prompt(prompt, out);
+}
+
 extern "C" MnnxStatus mnnx_llm_tokenizer_encode_multimodal(
     MnnxLlm* llm, const MnnxLlmMediaPrompt* prompt, bool add_special_tokens,
     MnnxTokenBuffer* out_tokens) {
@@ -293,7 +303,7 @@ extern "C" MnnxStatus mnnx_llm_tokenizer_encode_multimodal(
         return MNNX_ERROR_NULL_POINTER;
     }
     try {
-        const MnnxStatus validated = validate_prompt(*prompt);
+        const MnnxStatus validated = mnnx_internal_validate_prompt(*prompt);
         if (validated != MNNX_OK) {
             return validated;
         }
@@ -301,7 +311,8 @@ extern "C" MnnxStatus mnnx_llm_tokenizer_encode_multimodal(
             return MNNX_ERROR_INVALID_STATE;
         }
         MultimodalPrompt multimodal;
-        const MnnxStatus materialized = materialize_prompt(*prompt, multimodal);
+        const MnnxStatus materialized =
+            mnnx_internal_materialize_prompt(*prompt, multimodal);
         if (materialized != MNNX_OK) {
             return materialized;
         }
