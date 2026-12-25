@@ -1,0 +1,44 @@
+[workspace]
+members = ["mnnx-sys", "mnnx-bench"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "Apache-2.0"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+missing_docs = "warn"
+
+[package]
+name = "mnnx"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Faithful low-level Rust bindings for Alibaba MNN and MNN-LLM."
+
+[features]
+default = []
+llm = ["mnnx-sys/llm"]
+
+[dependencies]
+mnnx-sys = { path = "mnnx-sys", version = "0.1.0" }
+
+[[example]]
+name = "ppocr"
+path = "examples/ppocr.rs"
+
+[[example]]
+name = "mnnx-cli"
+path = "examples/mnnx-cli.rs"
+required-features = ["llm"]
+
+[dev-dependencies]
+clap = { version = "4", features = ["derive"] }
+image = "0.25"
+
+[lints]
+workspace = true

@@ -1,0 +1,19 @@
+[package]
+name = "mnnx-sys"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Raw C ABI shim and native build policy for MNN."
+build = "build.rs"
+
+[features]
+default = []
+llm = []
+
+[build-dependencies]
+bindgen = "0.72"
+cc = "1"
+
+[lints]
+workspace = true

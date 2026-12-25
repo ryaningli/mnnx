@@ -1,0 +1,48 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: recursive
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Install build prerequisites
+        run: sudo apt-get update && sudo apt-get install -y cmake clang libclang-dev llvm-dev
+      - name: Format check
+        run: cargo fmt --all -- --check
+      - name: Clippy (warnings as errors)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Test
+        run: cargo test --workspace --all-targets
+      - name: Doc tests
+        run: cargo test --workspace --doc
+      - name: Check (`llm` feature)
+        run: cargo check -p mnnx --all-targets --features llm
+      - name: Clippy (`llm` feature, warnings as errors)
+        run: cargo clippy --workspace --all-targets --features llm -- -D warnings
+      - name: Test (`mnnx`, `llm` feature)
+        run: cargo test -p mnnx --all-targets --features llm
+      - name: Test (`mnnx-sys`, `llm` feature)
+        run: cargo test -p mnnx-sys --all-targets --features llm
+      - name: Doc tests (`llm` feature)
+        run: cargo test -p mnnx --doc --features llm
+      - name: Build example (`ppocr`)
+        run: cargo build -p mnnx --example ppocr
+      - name: Build example (`mnnx-cli`, `llm` feature)
+        run: cargo build -p mnnx --example mnnx-cli --features llm
+      - name: Build tool (`mnnx-bench`)
+        run: cargo build -p mnnx-bench

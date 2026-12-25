@@ -1,0 +1,3 @@
+[submodule "mnnx-sys/vendor/MNN"]
+	path = mnnx-sys/vendor/MNN
+	url = https://github.com/alibaba/MNN.git
