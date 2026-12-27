@@ -358,7 +358,7 @@ before any native call; thread counts outside `i32` fail the same way.
 | `LlmOptions::memory`, `MediaRuntimeOptions::memory` | `memory` | `normal`, `high`, `low` |
 | `LlmOptions::reuse_kv` | `reuse_kv` | boolean; MNN decides how KV state is kept across calls |
 | `LlmOptions::prompt_cache` | `prompt_cache` | boolean; enables MNN prompt-cache prefix matching for `response_messages` |
-| `LlmOptions::kvcache_mmap` | `kvcache_mmap` | boolean; MNN requires it for `setPrefixCacheFile` |
+| `LlmOptions::kvcache_mmap` | `kvcache_mmap` | boolean; MNN requires it for `setPrefixCacheFile` and disk-backed snapshot/prefix KV |
 | `LlmOptions::prefix_cache_path` | `prefix_cache_path` | string; caller-owned directory for MNN prefix cache files |
 | `LlmOptions::tmp_path` | `tmp_path` | string; caller-selected MNN temporary cache directory |
 | `LlmOptions::attention_mode` | `attention_mode` | `i32`; MNN owns bit encoding and reuse adjustment |
@@ -430,7 +430,9 @@ its JSON into `jinja.context` with MNN's `ujson`, then refreshing
 Before `load` succeeds, configuration/dump/capability/`reuse_kv` and cache
 getter calls work against the snapshot, while runtime calls (`reset`,
 `generate_init`, `forward`, `sample`, `generate`, `response_*`,
-`sync_prompt_cache`, `set_prefix_cache_file`, tokenizer encode/decode, template
+`sync_prompt_cache`, `set_prefix_cache_file`, `reset_prefix_cache_state`,
+`save_prefix_cache_file`, `load_prefix_cache_file`,
+`prefix_cache_has_linear_attention`, tokenizer encode/decode, template
 rendering, context and history, `erase_history`, `set_kv_cache_info`,
 `switch_mode`) return `InvalidState` from the shim. Cache paths
 (`prefix_cache_path`, `tmp_path`, `kvcache_mmap`) are configuration captured by
@@ -494,13 +496,27 @@ MNN during `load`, so set them through `LlmOptions` before opening.
   lifecycle. Callers must follow MNN's prefix-cache sequence: a prefill-only
   response (`max_new_tokens == Some(0)`) for the cached base prefix before
   suffix responses.
+- `save_prefix_cache_file(filename)` (Section 3.7 binding glue) validates active
+  disk-backed KV/state and writes MNN's live full-attention KV /
+  linear-attention state into that same prefix-cache file layout with sync
+  markers carrying `mnnx-snapshot-v1` token/layout metadata;
+  `load_prefix_cache_file(filename, base_tokens)` validates markers/layout/token
+  metadata, restores that state into active KV under MNN's captured temp path
+  (including flash-attention layout fields), clears cached prompt-prefix state,
+  and seeds history with `base_tokens`, returning `InvalidState` when the fast
+  path is unavailable so callers can fall back to `set_prefix_cache_file` and
+  `OperationFailed` for corrupt/mismatched snapshots. `prefix_cache_has_linear_attention()`
+  reuses MNN's layout inspection (shared KV layers supported) and reports
+  whether the layout contains linear attention layers. Linear state can only be
+  restored at its exact saved token length; full-attention snapshots allow
+  shorter prefix restores. `reset_prefix_cache_state()` clears MNN prefix
+  bookkeeping without touching live KV.
 - Multi-turn and branching: `response_messages` with `prompt_cache=true` lets
   MNN reuse the unchanged conversation prefix across turns. Callers can edit
   the message list and call `erase_history(begin, end)` to return to an earlier
   token boundary for an in-memory branch; MNN's prompt-cache handling owns the
-  resulting reuse/replay policy. MNN exposes disk prefix caching through
-  `setPrefixCacheFile`; it does not expose a generic KV snapshot file format,
-  so `mnnx` binds MNN's prefix-cache API rather than inventing one.
+  resulting reuse/replay policy. Disk snapshot capture/restore remains
+  caller-driven through `save_prefix_cache_file` and `set_prefix_cache_file`.
 - `capabilities()` returns `is_visual`/`is_audio`/`has_talker` from the config
   snapshot; `config()` shares the snapshot; `dump_config()`/`set_config()`
   operate on MNN's config; `reuse_kv()` and the cache getters
@@ -582,10 +598,10 @@ integer ranges. Video parts are not bound.
 - `mnnx` exposes MNN's low-level `Llm::response` transports and cache controls
   but adds no Rust chat/session manager, streaming framework, UTF-8 renderer,
   or generation loop; callers and examples drive conversation flow.
-- MNN's disk prefix cache stores a prefix keyed by a caller-chosen filename
-  under `prefix_cache_path`; there is no public MNN generic KV state snapshot
-  format. `mnnx` therefore leaves branch/cache-file lifecycle management to the
-  caller instead of inventing a cross-process snapshot format.
+- MNN's disk prefix cache stores state keyed by a caller-chosen filename
+  under `prefix_cache_path`. `mnnx` exposes MNN's own prefix file layout
+  through `save_prefix_cache_file` without defining a new format; callers own
+  snapshot scheduling, matching policy, and cache-file lifecycle.
 - MNN's prompt-cache prefix matching is reached through `response_messages`;
   `response_tokens`, `response_text`, and `response_multimodal` call MNN's token
   response path and do not receive prompt-cache prefix reuse. Multimodal

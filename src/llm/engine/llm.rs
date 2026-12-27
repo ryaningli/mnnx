@@ -293,6 +293,28 @@ impl Llm {
         ffi::llm_generate(self.raw, &raw_tokens, max_new_tokens)
     }
 
+    /// Advances MNN's stateful generation loop by `max_new_tokens`.
+    ///
+    /// Maps to MNN's `Llm::generate(int max_token)` continuation form: it
+    /// consumes logits produced by a prior prefill-only `response`/`generate`
+    /// call and writes any text through MNN's current context ostream (which
+    /// remains unset in `mnnx`). `0` performs no generation (MNN marks the
+    /// context status `MaxTokensFinished`). Intended for caller-owned stepping
+    /// loops: sample tokens are visible through [`Llm::context`]
+    /// (`current_token` / `status`) after each call.
+    ///
+    /// # Errors
+    ///
+    /// Returns an invalid-argument error when `max_new_tokens` exceeds MNN's
+    /// `i32` range, an invalid-state error when the model is not loaded or has
+    /// no prefill logits from a non-empty sequence, or an MNN or shim error
+    /// when generation ends in an error status.
+    pub fn generate_continuation(&mut self, max_new_tokens: usize) -> Result<()> {
+        let max_new_tokens =
+            i32::try_from(max_new_tokens).map_err(|_| Error::invalid_argument())?;
+        ffi::llm_generate_continuation(self.raw, max_new_tokens)
+    }
+
     /// Runs MNN's `Llm::response` for pre-encoded `tokens` and returns the raw
     /// output bytes.
     ///
@@ -642,6 +664,103 @@ impl Llm {
     pub fn set_prefix_cache_file(&mut self, filename: &str, flag: i32) -> Result<bool> {
         let filename = ffi::c_string(filename)?;
         ffi::llm_set_prefix_cache_file(self.raw, filename.as_c_str(), flag)
+    }
+
+    /// Clears MNN's prefix-cache bookkeeping without touching live KV.
+    ///
+    /// Resets MNN's prefix mode, prefix filename/call counters, pending erase
+    /// flag, cached prompt text, and pending `KVMeta` prefix fields. Callers
+    /// reset or re-prefill the KV afterwards.
+    ///
+    /// # Errors
+    ///
+    /// Returns an invalid-state error when the model is not loaded, or an MNN
+    /// or shim error when the reset fails.
+    pub fn reset_prefix_cache_state(&mut self) -> Result<()> {
+        ffi::llm_reset_prefix_cache_state(self.raw)
+    }
+
+    /// Saves MNN's current KV and linear-attention state as a prefix-cache
+    /// file group under MNN's captured `prefix_cache_path`.
+    ///
+    /// Writes MNN's `<filename>_<layer>.k/.v` files and `_sync.k`/`_sync.v`
+    /// markers from the live state; the markers also carry compact
+    /// `mnnx-snapshot-v1` layout/token metadata for validation by
+    /// [`Llm::load_prefix_cache_file`]. The files remain readable by MNN's own
+    /// [`Llm::set_prefix_cache_file`] protocol. Requires a loaded model with
+    /// `kvcache_mmap=true`, inactive prefix state, no pending erase/append,
+    /// initialized disk-backed active KV for full-attention layers (or
+    /// initialized linear state), no `ple_ngram` config, and a supported layer
+    /// layout. The caller owns `filename` and its disk lifecycle; existing
+    /// files for `filename` are overwritten.
+    ///
+    /// # Errors
+    ///
+    /// Returns an invalid-argument error when `filename` is empty or contains
+    /// an interior NUL, an invalid-state error when the model is not loaded,
+    /// `kvcache_mmap` is off, prefix state is active or has pending edits, or
+    /// active KV is uninitialized/memory-backed, and an operation-failed error
+    /// for unsupported cache layouts, quantized KV, `ple_ngram`, or file write
+    /// failures.
+    pub fn save_prefix_cache_file(&mut self, filename: &str) -> Result<()> {
+        if filename.is_empty() {
+            return Err(Error::invalid_argument());
+        }
+        let filename = ffi::c_string(filename)?;
+        ffi::llm_save_prefix_cache_file(self.raw, filename.as_c_str())
+    }
+
+    /// Returns whether the model's prefix-cache layout contains linear
+    /// attention layers.
+    ///
+    /// Uses MNN's own cached layout inspection; shared KV layers are excluded
+    /// from prefix layers and supported. Linear-attention state records one
+    /// recurrent state at the exact saved token count, so a snapshot for such
+    /// a model can only be restored at its full token length; full-attention
+    /// models allow restoring any shorter prefix.
+    ///
+    /// # Errors
+    ///
+    /// Returns an invalid-state error when the model is not loaded, or an
+    /// operation-failed error when the layout is unsupported.
+    pub fn prefix_cache_has_linear_attention(&self) -> Result<bool> {
+        ffi::llm_prefix_cache_has_linear_attention(self.raw)
+    }
+
+    /// Restores MNN's active KV and linear-attention state from a saved
+    /// prefix-cache file group without MNN's PendingRead copy pass.
+    ///
+    /// `base_tokens` is the exact token history represented by the snapshot;
+    /// after success, normal token responses continue from `base_tokens.len()`
+    /// and snapshot files remain unchanged. Active KV uses copied files under
+    /// MNN's captured `tmp_path`, requiring `kvcache_mmap=true`. Snapshots
+    /// written by [`Llm::save_prefix_cache_file`] validate their `_sync`
+    /// markers and layout/token metadata: linear-attention models require
+    /// `base_tokens.len()` to equal the saved token count, while full-attention
+    /// models accept shorter prefixes. Legacy snapshots with empty sync
+    /// markers (written by MNN's own prefix-write path) are accepted without
+    /// metadata checks.
+    ///
+    /// # Errors
+    ///
+    /// Returns an invalid-argument error for an empty/NUL filename or empty
+    /// `base_tokens`; an invalid-state error when the model is not loaded, the
+    /// layout is unsupported or quantized, `ple_ngram` is configured, captured
+    /// `tmp_path` is empty, managers are not initialized yet, or prefix mode is
+    /// active (callers may fall back to [`Llm::set_prefix_cache_file`]); and
+    /// an operation-failed error for missing, malformed, truncated, or
+    /// layout/token-mismatched snapshot files.
+    pub fn load_prefix_cache_file(
+        &mut self,
+        filename: &str,
+        base_tokens: &[TokenId],
+    ) -> Result<()> {
+        if filename.is_empty() || base_tokens.is_empty() {
+            return Err(Error::invalid_argument());
+        }
+        let filename = ffi::c_string(filename)?;
+        let tokens: Vec<i32> = base_tokens.iter().map(|token| token.get()).collect();
+        ffi::llm_load_prefix_cache_file(self.raw, filename.as_c_str(), &tokens)
     }
 
     /// Queries whether `token` is a stop token.

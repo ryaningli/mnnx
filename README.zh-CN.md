@@ -124,6 +124,12 @@ fn chat(model: &str) -> mnnx::Result<()> {
 `prefix_cache_path`，要求 `kvcache_mmap=true`），目录和文件生命周期由调用方
 自行管理，并遵循 MNN 的前缀缓存调用顺序（先对缓存的基础前缀做一次
 `max_new_tokens=0` 的 prefill-only response，再发后续 suffix response）。
+`Llm::save_prefix_cache_file` 将当前 KV / 线性注意力状态写入同一套 MNN
+前缀文件布局（带校验用元数据标记），`Llm::load_prefix_cache_file` 校验并将
+保存的快照恢复到活动 KV（绕过 MNN PendingRead 的逐层拷贝路径），
+`Llm::prefix_cache_has_linear_attention` 复用 MNN 布局检查报告模型是否含线性
+注意力（此类快照只支持按完整保存长度恢复），`Llm::reset_prefix_cache_state`
+清除 prefix 记账状态而不触碰活动 KV。
 `Llm::erase_history` 与 `Llm::set_kv_cache_info` 暴露 MNN 的历史/KV 回滚能力。
 
 ## 示例

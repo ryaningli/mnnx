@@ -378,6 +378,37 @@ extern "C" MnnxStatus mnnx_llm_generate(MnnxLlm* llm, const int32_t* tokens,
     }
 }
 
+extern "C" MnnxStatus mnnx_llm_generate_continuation(
+    MnnxLlm* llm, int32_t max_new_tokens) {
+    const MnnxStatus ready = mnnx_internal_require_llm(llm, false);
+    if (ready != MNNX_OK) {
+        return ready;
+    }
+    if (!llm->loaded) {
+        return MNNX_ERROR_INVALID_STATE;
+    }
+    if (max_new_tokens < 0) {
+        return MNNX_ERROR_INVALID_ARGUMENT;
+    }
+    try {
+        auto* engine = llm->llm;
+        auto* context = engine->getContext();
+        if (context == nullptr || engine->getOutputs().empty()) {
+            return MNNX_ERROR_INVALID_STATE;
+        }
+        {
+            std::lock_guard<std::mutex> lock(context->mutex);
+            if (context->all_seq_len <= 0) {
+                return MNNX_ERROR_INVALID_STATE;
+            }
+        }
+        engine->generate(static_cast<int>(max_new_tokens));
+        return mnnx_internal_llm_status_error(engine);
+    } catch (...) {
+        return MNNX_ERROR_INTERNAL;
+    }
+}
+
 extern "C" MnnxStatus mnnx_llm_is_stop(MnnxLlm* llm, int32_t token,
                                        bool* out_stop) {
     if (out_stop == nullptr) {

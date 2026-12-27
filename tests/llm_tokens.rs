@@ -8,7 +8,9 @@
 
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
+use std::time::SystemTime;
 
 use mnnx::error::ErrorKind;
 use mnnx::llm::{
@@ -83,6 +85,136 @@ fn greedy_decode(llm: &mut Llm, mut logits: Var, max_tokens: usize) -> Vec<Token
         logits = llm.forward(&[next], false).expect("decode forward");
     }
     tokens
+}
+
+fn baseline_decode(llm: &mut Llm, prompt: &[TokenId], max_tokens: usize) -> Vec<TokenId> {
+    reset_for_generation(llm);
+    let logits = llm.forward(prompt, true).expect("baseline prefill");
+    greedy_decode(llm, logits, max_tokens)
+}
+
+fn continuation_decode(llm: &mut Llm, max_tokens: usize) -> Vec<TokenId> {
+    let mut tokens = Vec::new();
+    for _ in 0..max_tokens {
+        llm.generate_continuation(1)
+            .expect("generate_continuation(1)");
+        let context = llm.context().expect("context after continuation step");
+        let Some(token) = context.current_token else {
+            break;
+        };
+        if llm.is_stop(token).expect("stop check") {
+            break;
+        }
+        assert_eq!(
+            context.status,
+            LlmStatus::MaxTokensFinished,
+            "continuation step must finish at max tokens"
+        );
+        tokens.push(token);
+    }
+    tokens
+}
+
+static PREFIX_CACHE_DIR_COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn unique_temp_dir(prefix: &str) -> TempDirGuard {
+    let counter = PREFIX_CACHE_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let base = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+    std::fs::create_dir_all(&base).expect("create target tmp dir");
+    let nonce = SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let path = base.join(format!("{prefix}-{}-{counter}-{nonce}", std::process::id()));
+    std::fs::create_dir_all(&path).expect("create temp dir");
+    TempDirGuard(path)
+}
+
+fn open_prefix_cache_llm(model_path: &Path, cache_dir: &Path) -> Llm {
+    let cache_path = cache_dir.to_str().expect("UTF-8 prefix cache dir");
+    let options = LlmOptions::new()
+        .with_sampler(SamplerConfig::greedy())
+        .with_reuse_kv(true)
+        .with_kvcache_mmap(true)
+        .with_prefix_cache_path(cache_path);
+    Llm::open(model_path, &options).expect("open prefix-cache llm")
+}
+
+fn open_snapshot_cache_llm(model_path: &Path, cache_dir: &Path) -> Llm {
+    let cache_path = cache_dir.to_str().expect("UTF-8 prefix cache dir");
+    let tmp_path = cache_dir.join("tmp");
+    std::fs::create_dir_all(&tmp_path).expect("create tmp cache dir");
+    let options = LlmOptions::new()
+        .with_sampler(SamplerConfig::greedy())
+        .with_reuse_kv(true)
+        .with_kvcache_mmap(true)
+        .with_prefix_cache_path(cache_path)
+        .with_tmp_path(tmp_path.to_str().expect("UTF-8 tmp cache dir"));
+    Llm::open(model_path, &options).expect("open snapshot-cache llm")
+}
+
+fn prefix_sync_k_files(dir: &Path, filename: &str) -> Vec<PathBuf> {
+    let prefix = format!("{filename}_");
+    let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
+        .expect("read prefix cache dir")
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with(&prefix) && name.ends_with("_sync.k"))
+        })
+        .collect();
+    files.sort();
+    files
+}
+
+type PrefixFileSnapshot = Vec<(String, u64, u64, Option<SystemTime>)>;
+
+fn fnv1a_hash(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+fn prefix_group_snapshot(dir: &Path, filename: &str) -> PrefixFileSnapshot {
+    let prefix = format!("{filename}_");
+    let mut entries: PrefixFileSnapshot = std::fs::read_dir(dir)
+        .expect("read prefix cache dir")
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with(&prefix))
+        })
+        .map(|path| {
+            let metadata = std::fs::metadata(&path).expect("prefix file metadata");
+            let bytes = std::fs::read(&path).expect("read prefix file");
+            (
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or_default()
+                    .to_string(),
+                metadata.len(),
+                fnv1a_hash(&bytes),
+                metadata.modified().ok(),
+            )
+        })
+        .collect();
+    entries.sort_by(|left, right| left.0.cmp(&right.0));
+    entries
 }
 
 fn assert_logits_var(logits: &mut Var) -> Vec<f32> {
@@ -1205,4 +1337,675 @@ fn llm_response_overloads_and_callback_streaming() {
             .expect("prefix cache query"),
         "prefix cache requires kvcache_mmap and must report false without error"
     );
+    let _has_linear = streamed
+        .prefix_cache_has_linear_attention()
+        .expect("prefix cache layout query");
+    let error = streamed
+        .save_prefix_cache_file("")
+        .expect_err("empty snapshot filename must be rejected");
+    assert_eq!(error.kind(), ErrorKind::InvalidArgument);
+    assert_eq!(error.raw_code(), -1);
+    let error = streamed
+        .save_prefix_cache_file("bad\0name")
+        .expect_err("NUL snapshot filename must be rejected");
+    assert_eq!(error.kind(), ErrorKind::InvalidArgument);
+    assert_eq!(error.raw_code(), -1);
+    let error = streamed
+        .save_prefix_cache_file("unused")
+        .expect_err("snapshot save requires kvcache_mmap");
+    assert_eq!(error.kind(), ErrorKind::InvalidState);
+    let error = streamed
+        .load_prefix_cache_file("", &tokens)
+        .expect_err("empty snapshot filename must be rejected");
+    assert_eq!(error.kind(), ErrorKind::InvalidArgument);
+    let error = streamed
+        .load_prefix_cache_file("unused", &[])
+        .expect_err("empty base token history must be rejected");
+    assert_eq!(error.kind(), ErrorKind::InvalidArgument);
+    let error = streamed
+        .load_prefix_cache_file("unused", &tokens)
+        .expect_err("fast restore requires kvcache_mmap");
+    assert_eq!(error.kind(), ErrorKind::InvalidState);
+}
+
+#[test]
+fn generate_continuation_steps_after_prefill_only_response() {
+    let Some(model_path) = env_model_path() else {
+        return;
+    };
+    let _guard = lock_model();
+    let options = LlmOptions::new()
+        .with_sampler(SamplerConfig::greedy())
+        .with_prompt_cache(true)
+        .with_reuse_kv(true);
+    let mut llm = Llm::open(&model_path, &options).expect("open continuation llm");
+    let messages = [ChatMessage::new("user", "Hello")];
+    llm.response_messages(&messages, Some(""), Some(0))
+        .expect("prefill-only response");
+    let mut tokens = Vec::new();
+    for _ in 0..8 {
+        llm.generate_continuation(1)
+            .expect("continuation generation step");
+        let context = llm.context().expect("context after continuation step");
+        let Some(token) = context.current_token else {
+            break;
+        };
+        if llm.is_stop(token).expect("stop check") {
+            break;
+        }
+        tokens.push(token);
+    }
+    assert!(
+        !tokens.is_empty(),
+        "continuation steps must sample at least one non-stop token"
+    );
+    let mut decoded = Vec::new();
+    for token in &tokens {
+        decoded.extend(llm.tokenizer_decode(*token).expect("decode sampled token"));
+    }
+    assert!(
+        !decoded.is_empty(),
+        "sampled tokens must decode to non-empty bytes"
+    );
+    let overflow = llm
+        .generate_continuation(usize::MAX)
+        .expect_err("usize::MAX must be rejected");
+    assert_eq!(overflow.kind(), ErrorKind::InvalidArgument);
+    assert_eq!(overflow.raw_code(), -1);
+}
+
+/// Verifies MNN's two-stage disk prefix-cache protocol across fresh writes,
+/// in-place entry switches, and a reopened handle.
+#[test]
+fn prefix_cache_file_two_stage_switch_and_reload() {
+    let Some(model_path) = env_model_path() else {
+        return;
+    };
+    let _guard = lock_model();
+    let cache_dir = unique_temp_dir("mnnx-prefix-cache");
+    let cache_root = cache_dir.0.as_path();
+
+    let mut llm = open_prefix_cache_llm(&model_path, cache_root);
+
+    let text_a = "The quick brown fox jumps over the lazy dog while counting every green tree beside the winding river and watching the silver fish swim beneath the old wooden bridge.";
+    let text_b = "A sturdy metal compass points north across the quiet harbor as three fishing boats return home carrying crates of fresh apples and bread to the crowded market square.";
+    let ids_a = llm.tokenizer_encode(text_a, true).expect("encode text_a");
+    let ids_b = llm.tokenizer_encode(text_b, true).expect("encode text_b");
+    assert!(
+        ids_a.len() >= 20,
+        "text_a must encode to at least 20 tokens, got {}",
+        ids_a.len()
+    );
+    assert!(
+        ids_b.len() >= 20,
+        "text_b must encode to at least 20 tokens, got {}",
+        ids_b.len()
+    );
+    assert_ne!(
+        ids_a[..12],
+        ids_b[..12],
+        "the two prompts must diverge early"
+    );
+    let base_a = &ids_a[..ids_a.len() - 1];
+    let suffix_a = &ids_a[ids_a.len() - 1..];
+    let base_b = &ids_b[..ids_b.len() - 1];
+    let suffix_b = &ids_b[ids_b.len() - 1..];
+
+    let baseline_a = baseline_decode(&mut llm, &ids_a, 6);
+    let baseline_b = baseline_decode(&mut llm, &ids_b, 6);
+    assert!(!baseline_a.is_empty(), "baseline A must decode tokens");
+    assert!(!baseline_b.is_empty(), "baseline B must decode tokens");
+    eprintln!("baseline_a={baseline_a:?} baseline_b={baseline_b:?}");
+
+    // Fresh write A: the prefill-only base call persists the prefix and the
+    // final-token call continues from in-memory state.
+    llm.reset().expect("reset before fresh write A");
+    assert!(
+        !llm.set_prefix_cache_file("entry_a", 0)
+            .expect("select fresh entry_a"),
+        "fresh entry_a must report no existing prefix cache"
+    );
+    llm.response_tokens(base_a, Some(""), Some(0))
+        .expect("prefill base_a prefix");
+    let base_a_context = llm.context().expect("context after base_a prefill");
+    eprintln!(
+        "fresh A after base: all_seq_len={} prompt_len={} prefill_us={} status={:?}",
+        base_a_context.all_seq_len,
+        base_a_context.prompt_len,
+        base_a_context.prefill_us,
+        base_a_context.status
+    );
+    assert_eq!(base_a_context.all_seq_len, base_a.len());
+    assert_eq!(base_a_context.prompt_len, base_a.len());
+    assert_eq!(base_a_context.status, LlmStatus::Running);
+    llm.response_tokens(suffix_a, Some(""), Some(0))
+        .expect("prefill suffix_a");
+    let full_a_context = llm.context().expect("context after full fresh A prompt");
+    eprintln!(
+        "fresh A after suffix: all_seq_len={} prompt_len={} prefill_us={} status={:?}",
+        full_a_context.all_seq_len,
+        full_a_context.prompt_len,
+        full_a_context.prefill_us,
+        full_a_context.status
+    );
+    assert_eq!(full_a_context.all_seq_len, ids_a.len());
+    assert_eq!(full_a_context.prompt_len, suffix_a.len());
+    assert_eq!(full_a_context.status, LlmStatus::Running);
+    let fresh_a = continuation_decode(&mut llm, 6);
+    assert!(!fresh_a.is_empty(), "fresh write A must decode tokens");
+    if fresh_a != baseline_a {
+        eprintln!(
+            "NOTE fresh write A decode differs from full-forward baseline (MNN prefill numerics): fresh={fresh_a:?} baseline={baseline_a:?}"
+        );
+    }
+    assert!(
+        !prefix_sync_k_files(cache_root, "entry_a").is_empty(),
+        "fresh write must create entry_a_*_sync.k markers"
+    );
+
+    // Fresh write B on the same handle after a reset.
+    llm.reset().expect("reset before fresh write B");
+    assert!(
+        !llm.set_prefix_cache_file("entry_b", 0)
+            .expect("select fresh entry_b"),
+        "fresh entry_b must report no existing prefix cache"
+    );
+    llm.response_tokens(base_b, Some(""), Some(0))
+        .expect("prefill base_b prefix");
+    let base_b_context = llm.context().expect("context after fresh base_b prefill");
+    eprintln!(
+        "fresh B after base: all_seq_len={} prompt_len={} prefill_us={} status={:?}",
+        base_b_context.all_seq_len,
+        base_b_context.prompt_len,
+        base_b_context.prefill_us,
+        base_b_context.status
+    );
+    assert_eq!(base_b_context.all_seq_len, base_b.len());
+    assert_eq!(base_b_context.prompt_len, base_b.len());
+    assert_eq!(base_b_context.status, LlmStatus::Running);
+    llm.response_tokens(suffix_b, Some(""), Some(0))
+        .expect("prefill suffix_b");
+    let full_b_context = llm.context().expect("context after full fresh B prompt");
+    eprintln!(
+        "fresh B after suffix: all_seq_len={} prompt_len={} prefill_us={} status={:?}",
+        full_b_context.all_seq_len,
+        full_b_context.prompt_len,
+        full_b_context.prefill_us,
+        full_b_context.status
+    );
+    assert_eq!(full_b_context.all_seq_len, ids_b.len());
+    assert_eq!(full_b_context.prompt_len, suffix_b.len());
+    assert_eq!(full_b_context.status, LlmStatus::Running);
+    let fresh_b = continuation_decode(&mut llm, 6);
+    assert!(!fresh_b.is_empty(), "fresh write B must decode tokens");
+    if fresh_b != baseline_b {
+        eprintln!(
+            "NOTE fresh write B decode differs from full-forward baseline (MNN prefill numerics): fresh={fresh_b:?} baseline={baseline_b:?}"
+        );
+    }
+    assert!(
+        !prefix_sync_k_files(cache_root, "entry_b").is_empty(),
+        "fresh write must create entry_b_*_sync.k markers"
+    );
+
+    // Switch back to A on the same handle; the existing-file branch skips the
+    // base prefill and loads the persisted prefix during the suffix call.
+    let a_files_before_restore = prefix_group_snapshot(cache_root, "entry_a");
+    llm.reset().expect("reset before restoring entry_a");
+    assert!(
+        llm.set_prefix_cache_file("entry_a", 0)
+            .expect("select entry_a"),
+        "written entry_a must validate as an existing prefix cache"
+    );
+    llm.response_tokens(base_a, Some(""), Some(0))
+        .expect("restore base_a prefill-only");
+    let restore_base_a = llm.context().expect("context after restore base_a");
+    eprintln!(
+        "restore A after base: all_seq_len={} prompt_len={} prefill_us={} status={:?}",
+        restore_base_a.all_seq_len,
+        restore_base_a.prompt_len,
+        restore_base_a.prefill_us,
+        restore_base_a.status
+    );
+    assert_eq!(restore_base_a.all_seq_len, base_a.len());
+    assert_eq!(restore_base_a.prompt_len, base_a.len());
+    assert_eq!(
+        restore_base_a.prefill_us, 0,
+        "existing prefix cache skips base prefill"
+    );
+    assert_eq!(restore_base_a.status, LlmStatus::MaxTokensFinished);
+    llm.response_tokens(suffix_a, Some(""), Some(0))
+        .expect("restore suffix_a prefill");
+    let restore_full_a = llm.context().expect("context after restore full A");
+    eprintln!(
+        "restore A after suffix: all_seq_len={} prompt_len={} prefill_us={} status={:?}",
+        restore_full_a.all_seq_len,
+        restore_full_a.prompt_len,
+        restore_full_a.prefill_us,
+        restore_full_a.status
+    );
+    assert_eq!(restore_full_a.all_seq_len, ids_a.len());
+    assert_eq!(restore_full_a.prompt_len, suffix_a.len());
+    assert_eq!(restore_full_a.status, LlmStatus::Running);
+    let restored_a = continuation_decode(&mut llm, 6);
+    assert_eq!(
+        restored_a, fresh_a,
+        "restored A decode must match fresh write A"
+    );
+    let a_files_after_restore = prefix_group_snapshot(cache_root, "entry_a");
+    assert_eq!(
+        a_files_after_restore, a_files_before_restore,
+        "restore must not modify entry_a prefix cache files (length/content/mtime)"
+    );
+
+    // Switch to B on the same handle.
+    let b_files_before_restore = prefix_group_snapshot(cache_root, "entry_b");
+    llm.reset().expect("reset before restoring entry_b");
+    assert!(
+        llm.set_prefix_cache_file("entry_b", 0)
+            .expect("select entry_b"),
+        "written entry_b must validate as an existing prefix cache"
+    );
+    llm.response_tokens(base_b, Some(""), Some(0))
+        .expect("restore base_b prefill-only");
+    let restore_base_b = llm.context().expect("context after restore base_b");
+    eprintln!(
+        "restore B after base: all_seq_len={} prompt_len={} prefill_us={} status={:?}",
+        restore_base_b.all_seq_len,
+        restore_base_b.prompt_len,
+        restore_base_b.prefill_us,
+        restore_base_b.status
+    );
+    assert_eq!(restore_base_b.all_seq_len, base_b.len());
+    assert_eq!(restore_base_b.prompt_len, base_b.len());
+    assert_eq!(
+        restore_base_b.prefill_us, 0,
+        "existing prefix cache skips base prefill for B"
+    );
+    assert_eq!(restore_base_b.status, LlmStatus::MaxTokensFinished);
+    llm.response_tokens(suffix_b, Some(""), Some(0))
+        .expect("restore suffix_b prefill");
+    let restore_full_b = llm.context().expect("context after restore full B");
+    eprintln!(
+        "restore B after suffix: all_seq_len={} prompt_len={} prefill_us={} status={:?}",
+        restore_full_b.all_seq_len,
+        restore_full_b.prompt_len,
+        restore_full_b.prefill_us,
+        restore_full_b.status
+    );
+    assert_eq!(restore_full_b.all_seq_len, ids_b.len());
+    assert_eq!(restore_full_b.prompt_len, suffix_b.len());
+    assert_eq!(restore_full_b.status, LlmStatus::Running);
+    let restored_b = continuation_decode(&mut llm, 6);
+    assert_eq!(
+        restored_b, fresh_b,
+        "restored B decode must match fresh write B"
+    );
+    let b_files_after_restore = prefix_group_snapshot(cache_root, "entry_b");
+    assert_eq!(
+        b_files_after_restore, b_files_before_restore,
+        "restore must not modify entry_b prefix cache files (length/content/mtime)"
+    );
+
+    // Reopen the model on the same prefix cache directory.
+    drop(llm);
+    let mut reloaded = open_prefix_cache_llm(&model_path, cache_root);
+    reloaded.reset().expect("reset before reloading entry_b");
+    assert!(
+        reloaded
+            .set_prefix_cache_file("entry_b", 0)
+            .expect("select entry_b after reopen"),
+        "entry_b must validate after reopening the model"
+    );
+    reloaded
+        .response_tokens(base_b, Some(""), Some(0))
+        .expect("reload base_b prefill-only");
+    let reload_base_b = reloaded.context().expect("context after reload base_b");
+    eprintln!(
+        "reload B after base: all_seq_len={} prompt_len={} prefill_us={} status={:?}",
+        reload_base_b.all_seq_len,
+        reload_base_b.prompt_len,
+        reload_base_b.prefill_us,
+        reload_base_b.status
+    );
+    assert_eq!(reload_base_b.all_seq_len, base_b.len());
+    assert_eq!(reload_base_b.prompt_len, base_b.len());
+    assert_eq!(
+        reload_base_b.prefill_us, 0,
+        "existing prefix cache skips base prefill after reopen"
+    );
+    assert_eq!(reload_base_b.status, LlmStatus::MaxTokensFinished);
+    reloaded
+        .response_tokens(suffix_b, Some(""), Some(0))
+        .expect("reload suffix_b prefill");
+    let reload_full_b = reloaded.context().expect("context after reload full B");
+    eprintln!(
+        "reload B after suffix: all_seq_len={} prompt_len={} prefill_us={} status={:?}",
+        reload_full_b.all_seq_len,
+        reload_full_b.prompt_len,
+        reload_full_b.prefill_us,
+        reload_full_b.status
+    );
+    assert_eq!(reload_full_b.all_seq_len, ids_b.len());
+    assert_eq!(reload_full_b.prompt_len, suffix_b.len());
+    assert_eq!(reload_full_b.status, LlmStatus::Running);
+    let reloaded_b = continuation_decode(&mut reloaded, 6);
+    assert_eq!(
+        reloaded_b, fresh_b,
+        "reloaded B decode must match fresh write B"
+    );
+}
+
+/// Verifies full KV snapshot save/restore and the linear-attention layout
+/// query for both full-attention and hybrid models.
+#[test]
+fn prefix_cache_snapshot_save_and_restore() {
+    let Some(model_path) = env_model_path() else {
+        return;
+    };
+    let _guard = lock_model();
+    let cache_dir = unique_temp_dir("mnnx-snapshot-cache");
+    let cache_root = cache_dir.0.as_path();
+    let mut llm = open_snapshot_cache_llm(&model_path, cache_root);
+    let has_linear_attention = llm
+        .prefix_cache_has_linear_attention()
+        .expect("query prefix cache layout");
+    eprintln!("snapshot test has_linear_attention={has_linear_attention}");
+
+    let text = "The quick brown fox jumps over the lazy dog while counting every green tree beside the winding river and watching the silver fish swim beneath the old wooden bridge.";
+    let ids = llm.tokenizer_encode(text, true).expect("encode prompt");
+    assert!(ids.len() >= 20);
+
+    reset_for_generation(&mut llm);
+    llm.response_tokens(&ids, Some(""), Some(0))
+        .expect("full prefill");
+    let generated = continuation_decode(&mut llm, 4);
+    assert!(!generated.is_empty(), "must generate continuation tokens");
+    let mut state_tokens = ids.clone();
+    state_tokens.extend(generated);
+    let context = llm.context().expect("context after decode");
+    assert_eq!(context.all_seq_len, state_tokens.len());
+
+    llm.save_prefix_cache_file("snap")
+        .expect("save full KV snapshot");
+    assert!(!prefix_sync_k_files(cache_root, "snap").is_empty());
+
+    // Append one token to the live state and sample the next token.
+    let extra_token = ids[0];
+    llm.response_tokens(&[extra_token], Some(""), Some(0))
+        .expect("live append token");
+    llm.generate_continuation(1).expect("live continuation");
+    let live_next = llm.context().expect("live context").current_token;
+    let live_next = live_next.expect("live next token");
+
+    // Fast restore copies snapshot state into the active KV files.
+    llm.load_prefix_cache_file("snap", &state_tokens)
+        .expect("fast full restore");
+    llm.response_tokens(&[extra_token], Some(""), Some(0))
+        .expect("fast restore suffix token");
+    llm.generate_continuation(1)
+        .expect("fast restored continuation");
+    let fast_next = llm
+        .context()
+        .expect("fast restored context")
+        .current_token
+        .expect("fast restored next token");
+    assert_eq!(
+        fast_next.get(),
+        live_next.get(),
+        "fast restored snapshot must continue identically"
+    );
+
+    // Restore the full snapshot and prefill the same extra token.
+    llm.reset().expect("reset before restore");
+    assert!(
+        llm.set_prefix_cache_file("snap", 0)
+            .expect("select snapshot"),
+        "snapshot must validate"
+    );
+    llm.response_tokens(&state_tokens, Some(""), Some(0))
+        .expect("restore prefix base (skipped)");
+    llm.response_tokens(&[extra_token], Some(""), Some(0))
+        .expect("restore suffix token");
+    let restored_context = llm.context().expect("restored context");
+    assert_eq!(restored_context.all_seq_len, state_tokens.len() + 1);
+    llm.generate_continuation(1).expect("restored continuation");
+    let restored_next = llm
+        .context()
+        .expect("restored next context")
+        .current_token
+        .expect("restored next token");
+    assert_eq!(
+        restored_next.get(),
+        live_next.get(),
+        "restored snapshot must continue identically"
+    );
+
+    if !has_linear_attention {
+        // Partial restore: load an arbitrary shorter prefix of the snapshot and
+        // prefill a diverging suffix.
+        let other_text = "Completely different suffix tokens that should diverge from the saved conversation entirely.";
+        let other = llm
+            .tokenizer_encode(other_text, false)
+            .expect("encode other");
+        let prefix_len = state_tokens.len() / 2;
+        let mut prompt = state_tokens[..prefix_len].to_vec();
+        prompt.extend(other);
+
+        reset_for_generation(&mut llm);
+        llm.response_tokens(&prompt[..prompt.len() - 1], Some(""), Some(0))
+            .expect("baseline prompt prefill");
+        llm.response_tokens(&prompt[prompt.len() - 1..], Some(""), Some(0))
+            .expect("baseline last token");
+        llm.generate_continuation(1).expect("baseline continuation");
+        let baseline_next = llm
+            .context()
+            .expect("baseline context")
+            .current_token
+            .expect("baseline next token");
+
+        llm.load_prefix_cache_file("snap", &prompt[..prefix_len])
+            .expect("fast partial restore");
+        llm.response_tokens(&prompt[prefix_len..], Some(""), Some(0))
+            .expect("fast partial suffix prefill");
+        let fast_partial_context = llm.context().expect("fast partial context");
+        assert_eq!(fast_partial_context.all_seq_len, prompt.len());
+        llm.generate_continuation(1)
+            .expect("fast partial continuation");
+        let fast_partial_next = llm
+            .context()
+            .expect("fast partial next context")
+            .current_token
+            .expect("fast partial next token");
+        assert_eq!(
+            fast_partial_next.get(),
+            baseline_next.get(),
+            "fast partial snapshot restore must match clean prefill"
+        );
+
+        llm.reset().expect("reset before partial restore");
+        assert!(
+            llm.set_prefix_cache_file("snap", 0)
+                .expect("select snapshot for partial restore"),
+            "snapshot must validate for partial restore"
+        );
+        llm.response_tokens(&prompt[..prefix_len], Some(""), Some(0))
+            .expect("partial prefix skipped");
+        llm.response_tokens(&prompt[prefix_len..], Some(""), Some(0))
+            .expect("partial suffix prefill");
+        let partial_context = llm.context().expect("partial context");
+        assert_eq!(partial_context.all_seq_len, prompt.len());
+        llm.generate_continuation(1).expect("partial continuation");
+        let partial_next = llm
+            .context()
+            .expect("partial next context")
+            .current_token
+            .expect("partial next token");
+        assert_eq!(
+            partial_next.get(),
+            baseline_next.get(),
+            "partial snapshot restore must match clean prefill"
+        );
+    }
+}
+
+/// Verifies save/load guards, metadata validation, and prefix-state reset.
+#[test]
+fn prefix_cache_snapshot_guards_and_metadata() {
+    let Some(model_path) = env_model_path() else {
+        return;
+    };
+    let _guard = lock_model();
+    let cache_dir = unique_temp_dir("mnnx-snapshot-guards");
+    let cache_root = cache_dir.0.as_path();
+    let mut llm = open_snapshot_cache_llm(&model_path, cache_root);
+    let has_linear_attention = llm
+        .prefix_cache_has_linear_attention()
+        .expect("query prefix cache layout");
+
+    let error = llm
+        .save_prefix_cache_file("fresh")
+        .expect_err("save before any prefill must fail without touching MNN");
+    assert_eq!(error.kind(), ErrorKind::InvalidState);
+    let error = llm
+        .generate_continuation(1)
+        .expect_err("continuation before prefill must be rejected");
+    assert_eq!(error.kind(), ErrorKind::InvalidState);
+
+    let text = "The quick brown fox jumps over the lazy dog while counting every green tree beside the winding river and watching the silver fish swim beneath the old wooden bridge.";
+    let ids = llm.tokenizer_encode(text, true).expect("encode prompt");
+    assert!(ids.len() >= 20);
+    reset_for_generation(&mut llm);
+    llm.response_tokens(&ids, Some(""), Some(0))
+        .expect("full prefill");
+    let generated = continuation_decode(&mut llm, 3);
+    assert!(!generated.is_empty(), "must generate continuation tokens");
+    let mut state_tokens = ids.clone();
+    state_tokens.extend(generated);
+
+    // A missing prefix entry leaves MNN in prefix mode; the explicit reset
+    // must clear that bookkeeping so saving works again.
+    llm.save_prefix_cache_file("snap")
+        .expect("save snapshot with metadata");
+    let marker = cache_root.join("snap_0_sync.k");
+    let marker_text = std::fs::read_to_string(&marker).expect("read marker metadata");
+    assert!(
+        marker_text.starts_with("mnnx-snapshot-v1 tokens="),
+        "marker must carry snapshot metadata: {marker_text:?}"
+    );
+    assert!(
+        !llm.set_prefix_cache_file("missing-prefix", 0)
+            .expect("select missing prefix")
+    );
+    let error = llm
+        .save_prefix_cache_file("blocked")
+        .expect_err("save while prefix mode is active must fail");
+    assert_eq!(error.kind(), ErrorKind::InvalidState);
+    llm.reset_prefix_cache_state()
+        .expect("reset prefix cache state");
+    llm.save_prefix_cache_file("after-reset")
+        .expect("save after prefix state reset");
+
+    // MNN's own prefix-write path leaves mSaveShareKvPrefix set; a later fast
+    // restore must still succeed and safely release the old active files.
+    llm.reset().expect("reset before sticky prefix write");
+    assert!(
+        !llm.set_prefix_cache_file("sticky-prefix", 0)
+            .expect("select fresh sticky prefix")
+    );
+    llm.response_tokens(&[ids[0]], Some(""), Some(0))
+        .expect("sticky prefix base prefill");
+    llm.response_tokens(&[ids[1]], Some(""), Some(0))
+        .expect("sticky prefix suffix prefill");
+    llm.load_prefix_cache_file("snap", &state_tokens)
+        .expect("fast load after MNN prefix-write path");
+    let sticky_restored = llm.context().expect("context after sticky restore");
+    assert_eq!(sticky_restored.all_seq_len, state_tokens.len());
+
+    // Missing sync markers must be rejected as a corrupt snapshot.
+    llm.save_prefix_cache_file("missing-sync")
+        .expect("save snapshot for marker check");
+    let sync_marker = cache_root.join("missing-sync_0_sync.k");
+    std::fs::remove_file(&sync_marker).expect("remove sync marker");
+    let error = llm
+        .load_prefix_cache_file("missing-sync", &state_tokens)
+        .expect_err("snapshot without sync marker must be rejected");
+    assert_eq!(error.kind(), ErrorKind::OperationFailed);
+
+    // Token-count metadata rejects a longer history and, for linear
+    // attention, a shorter history as well.
+    llm.save_prefix_cache_file("snap-length")
+        .expect("save snapshot for length checks");
+    let mut longer = state_tokens.clone();
+    longer.push(ids[0]);
+    let error = llm
+        .load_prefix_cache_file("snap-length", &longer)
+        .expect_err("history longer than saved snapshot must be rejected");
+    assert_eq!(error.kind(), ErrorKind::OperationFailed);
+    if has_linear_attention {
+        let shorter = &state_tokens[..state_tokens.len() - 1];
+        let error = llm
+            .load_prefix_cache_file("snap-length", shorter)
+            .expect_err("linear snapshot must require exact saved length");
+        assert_eq!(error.kind(), ErrorKind::OperationFailed);
+    }
+}
+
+/// Verifies snapshot save/restore under non-flash CPU attention layout.
+#[test]
+fn prefix_cache_snapshot_non_flash_attention() {
+    let Some(model_path) = env_model_path() else {
+        return;
+    };
+    let _guard = lock_model();
+    let cache_dir = unique_temp_dir("mnnx-snapshot-nonflash");
+    let cache_root = cache_dir.0.as_path();
+    let tmp_path = cache_root.join("tmp");
+    std::fs::create_dir_all(&tmp_path).expect("create tmp dir");
+    let mut llm = Llm::open(
+        &model_path,
+        &LlmOptions::new()
+            .with_sampler(SamplerConfig::greedy())
+            .with_reuse_kv(true)
+            .with_kvcache_mmap(true)
+            .with_prefix_cache_path(cache_root.to_str().expect("UTF-8 prefix dir"))
+            .with_tmp_path(tmp_path.to_str().expect("UTF-8 tmp dir"))
+            .with_attention_mode(0),
+    )
+    .expect("open non-flash attention llm");
+    let text =
+        "Non-flash attention snapshot test: causal KV rows must remain aligned after restore.";
+    let ids = llm.tokenizer_encode(text, true).expect("encode prompt");
+    assert!(ids.len() >= 12);
+    reset_for_generation(&mut llm);
+    llm.response_tokens(&ids, Some(""), Some(0))
+        .expect("non-flash prefill");
+    let generated = continuation_decode(&mut llm, 3);
+    assert!(!generated.is_empty());
+    let mut state_tokens = ids.clone();
+    state_tokens.extend(generated);
+    llm.save_prefix_cache_file("snap")
+        .expect("save non-flash snapshot");
+    let extra = ids[0];
+    llm.response_tokens(&[extra], Some(""), Some(0))
+        .expect("live non-flash append");
+    llm.generate_continuation(1)
+        .expect("live non-flash continuation");
+    let live_next = llm
+        .context()
+        .expect("live non-flash context")
+        .current_token
+        .expect("live next token");
+    llm.load_prefix_cache_file("snap", &state_tokens)
+        .expect("fast non-flash restore");
+    llm.response_tokens(&[extra], Some(""), Some(0))
+        .expect("non-flash suffix");
+    llm.generate_continuation(1)
+        .expect("non-flash restored continuation");
+    let restored_next = llm
+        .context()
+        .expect("restored non-flash context")
+        .current_token
+        .expect("restored next token");
+    assert_eq!(restored_next.get(), live_next.get());
 }

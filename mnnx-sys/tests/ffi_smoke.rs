@@ -1459,6 +1459,31 @@ mod llm {
                 ffi::MNNX_ERROR_NULL_POINTER
             );
             assert_eq!(
+                ffi::mnnx_llm_save_prefix_cache_file(ptr::null_mut(), response_text_input.as_ptr(),),
+                ffi::MNNX_ERROR_NULL_POINTER
+            );
+            assert_eq!(
+                ffi::mnnx_llm_prefix_cache_has_linear_attention(ptr::null(), &mut bool_value,),
+                ffi::MNNX_ERROR_NULL_POINTER
+            );
+            assert_eq!(
+                ffi::mnnx_llm_load_prefix_cache_file(
+                    ptr::null_mut(),
+                    response_text_input.as_ptr(),
+                    ptr::null(),
+                    0,
+                ),
+                ffi::MNNX_ERROR_NULL_POINTER
+            );
+            assert_eq!(
+                ffi::mnnx_llm_reset_prefix_cache_state(ptr::null_mut()),
+                ffi::MNNX_ERROR_NULL_POINTER
+            );
+            assert_eq!(
+                ffi::mnnx_llm_generate_continuation(ptr::null_mut(), 1),
+                ffi::MNNX_ERROR_NULL_POINTER
+            );
+            assert_eq!(
                 ffi::mnnx_llm_switch_mode(ptr::null_mut(), 0),
                 ffi::MNNX_ERROR_NULL_POINTER
             );
@@ -2540,6 +2565,67 @@ mod llm {
             unsafe { ffi::mnnx_llm_set_prefix_cache_file(llm, ptr::null(), 0, &mut prefix_exists) },
             ffi::MNNX_ERROR_NULL_POINTER
         );
+        // SAFETY: llm is loaded; null filename is rejected by the shim.
+        assert_eq!(
+            unsafe { ffi::mnnx_llm_save_prefix_cache_file(llm, ptr::null()) },
+            ffi::MNNX_ERROR_NULL_POINTER
+        );
+        let mut has_linear_attention = true;
+        // SAFETY: llm is loaded and has_linear_attention is writable.
+        assert_eq!(
+            unsafe {
+                ffi::mnnx_llm_prefix_cache_has_linear_attention(llm, &mut has_linear_attention)
+            },
+            ffi::MNNX_OK
+        );
+        // SAFETY: llm is loaded; null out parameters are rejected by the shim.
+        assert_eq!(
+            unsafe { ffi::mnnx_llm_prefix_cache_has_linear_attention(llm, ptr::null_mut()) },
+            ffi::MNNX_ERROR_NULL_POINTER
+        );
+        // SAFETY: llm is loaded; null base tokens are rejected by the shim.
+        assert_eq!(
+            unsafe {
+                ffi::mnnx_llm_load_prefix_cache_file(llm, c"unused".as_ptr(), ptr::null(), 1)
+            },
+            ffi::MNNX_ERROR_NULL_POINTER
+        );
+        let one_token = [1_i32];
+        // SAFETY: llm is loaded; empty token history is invalid.
+        assert_eq!(
+            unsafe {
+                ffi::mnnx_llm_load_prefix_cache_file(llm, c"unused".as_ptr(), one_token.as_ptr(), 0)
+            },
+            ffi::MNNX_ERROR_INVALID_ARGUMENT
+        );
+        // SAFETY: llm is loaded; negative token ids are invalid.
+        let negative_token = [-1_i32];
+        assert_eq!(
+            unsafe {
+                ffi::mnnx_llm_load_prefix_cache_file(
+                    llm,
+                    c"unused".as_ptr(),
+                    negative_token.as_ptr(),
+                    1,
+                )
+            },
+            ffi::MNNX_ERROR_INVALID_ARGUMENT
+        );
+        // SAFETY: llm is loaded; negative continuation budget is invalid.
+        assert_eq!(
+            unsafe { ffi::mnnx_llm_generate_continuation(llm, -1) },
+            ffi::MNNX_ERROR_INVALID_ARGUMENT
+        );
+        // SAFETY: llm is loaded but has no prefill logits yet.
+        assert_eq!(
+            unsafe { ffi::mnnx_llm_generate_continuation(llm, 1) },
+            ffi::MNNX_ERROR_INVALID_STATE
+        );
+        // SAFETY: llm is loaded; resetting prefix bookkeeping is valid.
+        assert_eq!(
+            unsafe { ffi::mnnx_llm_reset_prefix_cache_state(llm) },
+            ffi::MNNX_OK
+        );
         // SAFETY: llm is loaded; null reserve with a non-zero pair count is
         // rejected by the shim.
         assert_eq!(
@@ -2942,8 +3028,13 @@ mod llm {
             ffi::MNNX_OK
         );
         assert!(sampled_token >= 0);
+        // SAFETY: zero offset with non-zero size forwards to MNN full sampling.
+        assert_eq!(
+            unsafe { ffi::mnnx_llm_sample(llm, var, 0, 1, &mut sampled_token) },
+            ffi::MNNX_OK
+        );
+        assert!(sampled_token >= 0);
         for (offset, size, expected) in [
-            (0_i32, 1_i32, ffi::MNNX_ERROR_INVALID_ARGUMENT),
             (0, count_i32 + 1, ffi::MNNX_ERROR_INVALID_ARGUMENT),
             (-1, 0, ffi::MNNX_ERROR_INVALID_ARGUMENT),
             (0, -1, ffi::MNNX_ERROR_INVALID_ARGUMENT),

@@ -143,6 +143,16 @@ pub(crate) fn llm_generate(
     })
 }
 
+/// Runs MNN's continuation generation loop from the current prefill logits.
+pub(crate) fn llm_generate_continuation(
+    llm: NonNull<ffi::MnnxLlm>,
+    max_new_tokens: i32,
+) -> Result<()> {
+    // SAFETY: `llm` is a live handle and `max_new_tokens` is forwarded as-is.
+    let status = unsafe { ffi::mnnx_llm_generate_continuation(llm.as_ptr(), max_new_tokens) };
+    Error::from_status(status)
+}
+
 /// Queries whether `token` is a stop token.
 pub(crate) fn llm_is_stop(llm: NonNull<ffi::MnnxLlm>, token: i32) -> Result<bool> {
     scalar_output(|out| {
@@ -490,6 +500,51 @@ pub(crate) fn llm_set_prefix_cache_file(
         // writable bool.
         unsafe { ffi::mnnx_llm_set_prefix_cache_file(llm.as_ptr(), filename.as_ptr(), flag, out) }
     })
+}
+
+/// Clears MNN's prefix-cache bookkeeping without touching live KV.
+pub(crate) fn llm_reset_prefix_cache_state(llm: NonNull<ffi::MnnxLlm>) -> Result<()> {
+    // SAFETY: `llm` is live.
+    let status = unsafe { ffi::mnnx_llm_reset_prefix_cache_state(llm.as_ptr()) };
+    Error::from_status(status)
+}
+
+/// Writes MNN's current KV state as a prefix-cache file group.
+pub(crate) fn llm_save_prefix_cache_file(
+    llm: NonNull<ffi::MnnxLlm>,
+    filename: &CStr,
+) -> Result<()> {
+    // SAFETY: `llm` is live and `filename` is NUL-terminated.
+    let status = unsafe { ffi::mnnx_llm_save_prefix_cache_file(llm.as_ptr(), filename.as_ptr()) };
+    Error::from_status(status)
+}
+
+/// Reports whether the model's prefix-cache layout contains linear attention.
+pub(crate) fn llm_prefix_cache_has_linear_attention(llm: NonNull<ffi::MnnxLlm>) -> Result<bool> {
+    scalar_output(|out| {
+        // SAFETY: `llm` is live and `out` is a writable bool.
+        unsafe { ffi::mnnx_llm_prefix_cache_has_linear_attention(llm.as_ptr(), out) }
+    })
+}
+
+/// Restores MNN's active KV state from a saved prefix-cache file group.
+pub(crate) fn llm_load_prefix_cache_file(
+    llm: NonNull<ffi::MnnxLlm>,
+    filename: &CStr,
+    base_tokens: &[i32],
+) -> Result<()> {
+    // SAFETY: `llm` and `filename` are live for the call; `base_tokens`
+    // points to `base_tokens.len()` initialized i32 values (or is dangling
+    // with length zero, which the shim rejects without reading).
+    let status = unsafe {
+        ffi::mnnx_llm_load_prefix_cache_file(
+            llm.as_ptr(),
+            filename.as_ptr(),
+            base_tokens.as_ptr(),
+            base_tokens.len(),
+        )
+    };
+    Error::from_status(status)
 }
 
 /// Encodes text through MNN's tokenizer.

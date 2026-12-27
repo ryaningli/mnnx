@@ -101,6 +101,12 @@ limited to:
    generation, and status. Rust trampolines contain callback panics.
 7. Copying `setKVCacheInfo` reserve pairs into stable shim storage because MNN
    retains the `int*` in `KVMeta` until the next forward/sync.
+8. Writing/restoring the live full-attention KV / linear-attention state in
+   MNN's prefix-cache file layout (`save_prefix_cache_file`,
+   `load_prefix_cache_file`), reporting whether the prefix-cache layout
+   contains linear attention, and clearing MNN prefix-cache bookkeeping
+   (`reset_prefix_cache_state`), because MNN has no public snapshot/reset API.
+   See `docs/fidelity-contract.md` Section 3.7.
 
 Anything else requires updating `docs/fidelity-contract.md` first.
 
@@ -136,7 +142,11 @@ Every change should let a reviewer answer these questions from the diff:
 2. Diff MNN public headers (`include/MNN`,
    `transformers/llm/engine/include`, `tools/cv/include`,
    `tools/audio/include`) and internal headers the shim includes
-   (`llm/llm.hpp`, `llmconfig.hpp`, `tokenizer/tokenizer.hpp`, `ujson.hpp`).
+   (`llm/llm.hpp`, `llmconfig.hpp`, `tokenizer/tokenizer.hpp`, `ujson.hpp`,
+   `module/StaticModule.hpp`, `backend/cpu/CPUAttention.hpp`,
+   `backend/cpu/CPULinearAttention.hpp`, `backend/cpu/CPUKVCacheManager.hpp`,
+   `core/KVCacheManager.hpp`, `core/KVMeta.hpp`). Recheck private-member
+   accessors and the Section 3.7 snapshot layout/metadata on every MNN bump.
 3. Update `docs/fidelity-contract.md` (coverage matrix and deliberately unbound
    reasons) if contracts change.
 4. Update the C shim headers and implementations as passthroughs, then update

@@ -67,7 +67,7 @@ Any behavior that MNN does not provide must be:
 - (b) implemented in the C shim using MNN types; and
 - (c) documented in Section 3 as `mnnx` binding glue.
 
-Current binding glue is limited to the five items in Section 3:
+Current binding glue is limited to the items in Section 3:
 
 1. loading `LlmConfig` for a path, including directory-to-`config.json`
    resolution and the `context_file` merge that MNN performs in `Llm::load`;
@@ -81,9 +81,14 @@ Current binding glue is limited to the five items in Section 3:
    `PromptAudioPart::file_path`, and PCM samples into a MNN waveform `VARP`;
 5. tracking the resolved config JSON alongside a loaded `Llm` so `LlmConfig`
    getters, `Llm::capabilities`, and `Llm::dump_config` reflect `set_config`
-   patches.
+   patches;
+6. adapting MNN `std::ostream` response output to C callbacks/buffers and
+   copying `setKVCacheInfo` reserve pairs into stable shim storage;
+7. writing/restoring MNN's full-attention KV / linear-attention state in
+   MNN's own prefix-cache file layout and reporting whether that layout
+   contains linear attention (Section 3.7).
 
-A change that adds behavior outside these five items is not an acceptable
+A change that adds behavior outside these items is not an acceptable
 extension unless it is first added to this document.
 
 ### 1.4 Error, ABI, and ownership obligations
@@ -308,7 +313,7 @@ The matrix below records each MNN API behind these types.
 | `Llm::tokenizer_encode(const std::string&, bool)` | `mnnx_llm_tokenizer_encode` (`MnnxTokenBuffer`) | `Llm::tokenizer_encode(&mut self, &str, bool)` | bound | Delegates to MNN's tokenizer; no Rust-side tag filtering; requires loaded state. |
 | `Llm::tokenizer_encode(const MultimodalPrompt&, bool)` | `mnnx_llm_tokenizer_encode_multimodal` (`MnnxLlmMediaPrompt`) | `Llm::tokenizer_encode_multimodal(&mut self, &MediaPrompt, bool)` | bound | Virtual dispatch reaches MNN's multimodal implementation. Prompt structure/input validation runs before the loaded-state check, media decode/materialization runs only after the loaded check, and MNN error statuses after the call map to `OperationFailed`. Media materialization is glue (Section 3.4); markers and key correspondence remain MNN policy. |
 | `Llm::tokenizer_decode(int)` | `mnnx_llm_tokenizer_decode` (`MnnxLlmBuffer`) | `Llm::tokenizer_decode(&mut self, TokenId)` | bound | Returns raw bytes; no UTF-8 conversion. |
-| `Llm::generate(int max_token)` (continuation form) | — | — | deliberately unbound | Stateful generation loop bound to MNN's generation strategy and ostream state; callers use `forward`/`sample` explicitly or token-ID `generate`. |
+| `Llm::generate(int max_token)` (continuation form) | `mnnx_llm_generate_continuation` | `Llm::generate_continuation(&mut self, max_new_tokens: usize)` | bound | `max_new_tokens` must fit `i32` (negative values rejected; `0` verifies preconditions and marks `MAX_TOKENS_FINISHED` without generating); requires loaded state, non-empty prefill outputs, and a non-empty sequence (`all_seq_len > 0`), otherwise returns `InvalidState`; MNN error statuses after the call map to `OperationFailed`. Consumes logits from a prior prefill-only `response`/`generate` call; sampler and stepping remain MNN-owned, and sampled tokens are observed through `Llm::context` (`current_token`/`status`). |
 | `Llm::generate(Express::VARP, int)` | — | — | deliberately unbound | Embedding-input generation; same reason as `forward(VARP)`. |
 | `Llm::getOutputs`, `Llm::getOutputIndex`, `Llm::forwardRaw` | — | — | deliberately unbound | Raw hidden-state and internal graph output accessors; full Express graph binding is out of scope. |
 | `Llm::gen_attention_mask`, `Llm::gen_position_ids`, `Llm::embedding` | — | — | deliberately unbound | Public Express graph helpers for mask/position/embedding graphs; only the logits `Var` from `forward` is bound. |
@@ -328,6 +333,10 @@ The matrix below records each MNN API behind these types.
 | `Llm::create_lora` | — | — | deliberately unbound | LoRA adapter creation/side-loading is a tuning/adaptation workflow, not part of the runtime handle contract. |
 | `Llm::generateTTS`, `Llm::generateWavform`, `Llm::setWavformCallback` | — | — | deliberately unbound | Talker/TTS waveform generation and callbacks are outside the token-level LLM contract. |
 | `Llm::setPrefixCacheFile(const std::string&, int)` | `mnnx_llm_set_prefix_cache_file` | `Llm::set_prefix_cache_file(&mut self, &str, flag: i32) -> Result<bool>` | bound | Forwards `filename` and `flag` unchanged; MNN requires `kvcache_mmap=true` and returns whether a valid cache file exists (`false` is not an error). MNN validates/names files under `prefix_cache_path`; caller owns the directory and per-branch filenames/disk lifecycle, and must follow MNN's sequence (prefill-only response for the cached base prefix before suffix responses; calling a normal response directly against an existing cache is not supported by MNN). |
+| Live KV / `CPULinearAttention` state (no public MNN snapshot API) | `mnnx_llm_save_prefix_cache_file` | `Llm::save_prefix_cache_file(&mut self, &str) -> Result<()>` | extension (Section 3.7) | Writes the live KV / linear-attention state into MNN's `<prefix_cache_path>/<filename>_<layer>.k/.v` layout with `_sync.k`/`_sync.v` markers carrying compact `mnnx-snapshot-v1` token/layout metadata. Uses MNN's captured layer paths, validates active disk-backed KV (or initialized linear state) before copying, and never mutates live KV/`KVMeta`. Requires loaded state, `kvcache_mmap=true`, inactive prefix mode, no pending erase/append, supported layout, and no `ple_ngram`; caller owns filename and disk lifecycle. |
+| Prefix-cache layout inspection (no public MNN getter) | `mnnx_llm_prefix_cache_has_linear_attention` | `Llm::prefix_cache_has_linear_attention(&self) -> Result<bool>` | extension (Section 3.7) | Reuses MNN's own `Llm::inspectCacheLayout` state (`mHasLinearAttention`, `mHasSparseCache`, `mPrefixCacheNums`, `mPrefixNeedsValue`); reports whether the supported layout includes `LinearAttention` layers (shared KV layers excluded as MNN does). Linear-attention snapshots can only be restored at their exact saved token length, whereas full-attention snapshots allow shorter prefixes. |
+| Prefix-cache bookkeeping reset (no public MNN reset) | `mnnx_llm_reset_prefix_cache_state` | `Llm::reset_prefix_cache_state(&mut self) -> Result<()>` | extension (Section 3.7) | Resets MNN's prefix mode/filename/call counters/file-exist flag, pending erase and cached prompt text, plus pending `KVMeta` prefix fields, without touching live KV. Requires loaded state. |
+| Fast prefix-cache restore (no public MNN API) | `mnnx_llm_load_prefix_cache_file` | `Llm::load_prefix_cache_file(&mut self, &str, &[TokenId]) -> Result<()>` | extension (Section 3.7) | Validates sync markers and `mnnx-snapshot-v1` metadata when present (legacy empty markers accepted without metadata checks), copies full-attention layer files into MNN's captured `tmp_path` and maps them, restores linear state, installs manager fields including `mFlashAttentionUpperKv` plus `KVMeta`/`LlmContext` state, and clears cached prompt-prefix bookkeeping. Requires initialized managers, non-quantized KV, `kvcache_mmap=true`, captured tmp path, no `ple_ngram`, and inactive prefix mode; returns `InvalidState` before modifying live state when the fast path is unavailable so callers may fall back to `setPrefixCacheFile`, and `OperationFailed` for corrupt or layout/token-mismatched snapshots. |
 | `Llm::syncPromptCache(const ChatMessages&)` | `mnnx_llm_sync_prompt_cache` | `Llm::sync_prompt_cache(&mut self, &[ChatMessage])` | bound | NUL validation in Rust; forwards MNN prompt-cache text synchronization after post-processing an assistant reply. |
 | `Llm::getLog` | — | — | deliberately unbound | Compile-time-gated diagnostic log buffer; `mnnx` has no logging framework. |
 | `Llm::getExecutor` | — | — | deliberately unbound | Exposes MNN's runtime manager/executor object; runtime introspection beyond capabilities is out of scope. |
@@ -586,10 +595,61 @@ stable pointer to MNN so a temporary Rust slice cannot dangle. This is a
 pointer-lifetime adaptation only; the reserve semantics and validation remain
 MNN's.
 
+### 3.7 Prefix-cache snapshot writer, fast restore, and prefix-state reset
+
+MNN's public prefix-cache API only reads or writes prefix files through
+prefill responses and offers no generic method to dump the current KV /
+linear-attention state or to clear its prefix bookkeeping. The shim reads MNN's
+internal `Llm::mModule`, `StaticModule::getSession()`,
+`CPUAttention::mKVCacheManager`, `CPULinearAttention::mStateCache`, and MNN's
+own layout-inspection fields (`mHasLinearAttention`, `mHasSparseCache`,
+`mPrefixCacheNums`, `mPrefixNeedsValue`) to map the loaded pipeline.
+
+`mnnx_llm_save_prefix_cache_file` validates the supported layout (same
+`inspectCacheLayout` rules as `setPrefixCacheFile`, including shared KV layer
+exclusion and unsupported sparse/linear types), active prefix state, pending
+edits, `ple_ngram`, and initialized disk-backed active KV managers (or linear
+state tensors) before writing. It copies full-attention active KV bytes and
+linear-attention state tensors into MNN's `<filename>_<layer>.k/.v` layout
+under the manager's captured `prefix_cache_path`, writes `_sync.k`/`_sync.v`
+markers containing a compact `mnnx-snapshot-v1` token/layout metadata line,
+and removes stale value markers for stateless linear layers and extra layer
+files. It never mutates live KV or `KVMeta`, so failures do not corrupt the
+active session.
+
+`mnnx_llm_load_prefix_cache_file` is the restore counterpart. It validates
+sync markers and metadata when present (legacy empty markers written by MNN's
+own prefix-write path are accepted without metadata checks), enforces token
+count (limited by saved length for full attention; exact saved length for
+linear attention), validates head/packing/flash layout, copies full-attention
+layer files into MNN's captured tmp directory and maps them, restores linear
+state tensors, installs manager fields including `mFlashAttentionUpperKv` (also
+safely releasing old active managers, including the sticky
+`mSaveShareKvPrefix` case), resets `KVMeta`/prefix bookkeeping and cached
+prompt text, and seeds `LlmContext` history with `base_tokens`. Normal token
+responses then continue from that prefix. Snapshot files under
+`prefix_cache_path` are left unchanged; active KV uses separate copied files.
+It returns `InvalidState` before modifying live state when the fast path is
+unavailable (layout/quantization/`ple_ngram`/config problems, uninitialized
+managers, missing captured tmp path, or active prefix mode) so callers may fall back to
+MNN's `setPrefixCacheFile` protocol, and `OperationFailed` for missing,
+corrupt, or layout/token-mismatched snapshot files. All failure paths clean up
+staged temp files with RAII.
+
+`mnnx_llm_prefix_cache_has_linear_attention` reuses MNN's cached layout
+inspection and reports whether the supported layout includes linear attention
+(shared KV layers excluded as MNN does). `mnnx_llm_reset_prefix_cache_state`
+clears MNN's prefix mode/filename/call counters/file-exist flag, pending erase,
+cached prompt text, and pending `KVMeta` prefix fields without touching KV.
+
+All four helpers depend on the vendored MNN internal C++ layout and must be
+rechecked on MNN upgrades.
+
 Prefix-cache file naming/validation (`setPrefixCacheFile`) and prompt-cache
 text sync/matching (`syncPromptCache`, `Llm::response(ChatMessages)`) are
-direct MNN passthroughs; `mnnx` does not implement a cache format, state file,
-or prefix matcher.
+direct MNN passthroughs; `mnnx` reuses MNN's prefix-cache file layout in the
+Section 3.7 writer instead of defining a new KV format; the marker metadata is
+ignored by MNN's own reader and validated only by mnnx.
 
 ## 4. Review Governance Checklist
 

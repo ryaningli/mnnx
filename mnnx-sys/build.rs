@@ -40,6 +40,7 @@ const LLM_SHIM_SOURCES: &[&str] = &[
     "mnnx_llm_media.cpp",
     "mnnx_llm_response.cpp",
     "mnnx_llm_engine.cpp",
+    "mnnx_llm_snapshot.cpp",
     "mnnx_llm_var.cpp",
 ];
 
@@ -62,6 +63,7 @@ const LLM_INCLUDE_PATHS: &[&str] = &[
     "tools/cv/include",
     "tools/audio/include",
     "3rd_party",
+    "3rd_party/flatbuffers/include",
     "source",
     "express",
     "schema/current",

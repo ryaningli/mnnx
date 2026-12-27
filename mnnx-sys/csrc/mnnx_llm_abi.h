@@ -255,6 +255,18 @@ MnnxStatus mnnx_llm_sample(MnnxLlm* llm, const MnnxVar* logits,
 MnnxStatus mnnx_llm_generate(MnnxLlm* llm, const int32_t* tokens,
                              size_t token_count, int32_t max_new_tokens,
                              MnnxTokenBuffer* out_tokens);
+/*
+ * MNN's stateful continuation form `Llm::generate(int max_token)`: advances
+ * the current generation strategy from logits left by a prior prefill-only
+ * `response`/`generate` call and writes any output through MNN's current
+ * context ostream. Negative `max_new_tokens` is rejected; `0` verifies MNN's
+ * continuation precondition and performs no generation (MNN marks the status
+ * `MAX_TOKENS_FINISHED`). Returns INVALID_STATE when no prior prefill logits
+ * exist or the context is at the start of a sequence. MNN error statuses after
+ * the call return MNNX_ERROR_OPERATION_FAILED instead of success.
+ */
+MnnxStatus mnnx_llm_generate_continuation(MnnxLlm* llm,
+                                          int32_t max_new_tokens);
 MnnxStatus mnnx_llm_is_stop(MnnxLlm* llm, int32_t token, bool* out_stop);
 MnnxStatus mnnx_llm_stoped(MnnxLlm* llm, bool* out_stoped);
 
@@ -356,6 +368,61 @@ MnnxStatus mnnx_llm_sync_prompt_cache(
  */
 MnnxStatus mnnx_llm_set_prefix_cache_file(
     MnnxLlm* llm, const char* filename, int32_t flag, bool* out_exists);
+/*
+ * Clears MNN's prefix-cache bookkeeping (`Llm::prefixCacheMode`/filename/call
+ * counters, pending erase and cached prompt text) and resets KVMeta's pending
+ * prefix fields without touching live KV. Requires loaded state. Callers reset
+ * or re-prefill the KV afterwards.
+ */
+MnnxStatus mnnx_llm_reset_prefix_cache_state(MnnxLlm* llm);
+/*
+ * Writes MNN's current KV/linear-attention state under MNN's captured
+ * `prefix_cache_path` as a complete prefix-cache group named `filename`. The
+ * files follow MNN's `<filename>_<layer>.k/.v` layout with `_sync.k`/
+ * `_sync.v` markers and carry a compact `mnnx-snapshot-v1` layout/token
+ * metadata line in the markers, so both MNN's own reader and
+ * `mnnx_llm_load_prefix_cache_file` can restore the state. Requires a loaded
+ * model, `kvcache_mmap=true`, inactive prefix state, no pending erase/append,
+ * a supported layout, initialized disk-backed active KV for full-attention
+ * layers (or initialized linear state for linear layers), and no `ple_ngram`
+ * config. Returns INVALID_STATE for uninitialized/memory-backed active state
+ * and OPERATION_FAILED for unsupported layouts/quantization, `ple_ngram`, or
+ * write failures. The caller owns `filename` and its disk lifecycle; existing
+ * files for `filename` are overwritten.
+ */
+MnnxStatus mnnx_llm_save_prefix_cache_file(MnnxLlm* llm,
+                                           const char* filename);
+/*
+ * Reports whether the loaded model's supported prefix-cache layout includes
+ * linear attention layers. Uses MNN's own cached layout inspection (shared KV
+ * layers are excluded from prefix layers and supported). A linear-attention
+ * state is only valid at the exact token count written by
+ * `mnnx_llm_save_prefix_cache_file`, so callers cannot restore an arbitrary
+ * shorter prefix of such a snapshot. Requires loaded state and a supported
+ * cache layout.
+ */
+MnnxStatus mnnx_llm_prefix_cache_has_linear_attention(
+    const MnnxLlm* llm, bool* out_has_linear_attention);
+/*
+ * Restores MNN's active KV and linear-attention state from a prefix-cache
+ * group written by `mnnx_llm_save_prefix_cache_file` (or MNN's own prefix
+ * write path, whose empty sync markers are accepted as legacy snapshots
+ * without metadata checks). `base_tokens` supplies the exact `base_count`
+ * token history represented by the snapshot; after success, normal token
+ * responses continue from `base_count` without MNN's PendingRead copy pass.
+ * For mnnx snapshots, validates `_sync` markers and layout/token metadata
+ * (mismatched layout/token count returns OPERATION_FAILED; linear-attention
+ * snapshots require `base_count == saved_tokens`; full-attention snapshots
+ * allow shorter prefixes). Snapshot files remain unchanged; active KV uses
+ * copied files under MNN's captured `tmp_path`. Returns INVALID_STATE when
+ * layout is unsupported/quantized/uninitialized, `kvcache_mmap=false`,
+ * captured tmp path is empty, `ple_ngram` is configured, or prefix mode is
+ * active (callers may fall back to `mnnx_llm_set_prefix_cache_file`), and
+ * OPERATION_FAILED for missing/invalid/mismatched snapshot files.
+ */
+MnnxStatus mnnx_llm_load_prefix_cache_file(
+    MnnxLlm* llm, const char* filename, const int32_t* base_tokens,
+    size_t base_count);
 /*
  * Forwards KV-cache add/remove counts and `reserve` pairs `(begin, count)` to
  * MNN's `Llm::setKVCacheInfo`. `reserve_pair_count` is the number of pairs and

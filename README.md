@@ -125,6 +125,13 @@ fn chat(model: &str) -> mnnx::Result<()> {
 configured `prefix_cache_path` (`kvcache_mmap=true` required); callers manage
 directories and filenames and follow MNN's prefix-cache sequence (a
 prefill-only response for the cached base prefix before suffix responses).
+`Llm::save_prefix_cache_file` writes the live KV / linear-attention state into
+that same MNN prefix-file layout with validated metadata markers,
+`Llm::load_prefix_cache_file` validates and restores a saved group into active
+KV without MNN's PendingRead copy pass, `Llm::prefix_cache_has_linear_attention`
+reuses MNN's layout inspection to report whether shorter prefix restores are
+unsupported by linear attention, and `Llm::reset_prefix_cache_state` clears
+prefix bookkeeping without touching live KV.
 `Llm::erase_history` and `Llm::set_kv_cache_info` expose MNN's history/KV
 rollback controls.
 
