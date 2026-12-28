@@ -72,28 +72,20 @@ const LLM_INCLUDE_PATHS: &[&str] = &[
 
 fn main() {
     for variable in [
-        "MNN_SRC",
-        "CMAKE",
-        "NUM_JOBS",
-        "CC",
-        "CXX",
-        "CFLAGS",
-        "CXXFLAGS",
-        "HOST",
-        "TARGET",
-        "MNN_CMAKE_TOOLCHAIN_FILE",
+        "MNN_SRC", "CMAKE", "NUM_JOBS", "CC", "CXX", "CFLAGS", "CXXFLAGS", "HOST", "TARGET",
     ] {
         println!("cargo:rerun-if-env-changed={variable}");
     }
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=csrc");
-    if let Some(toolchain) =
-        env::var_os("MNN_CMAKE_TOOLCHAIN_FILE").filter(|value| !value.is_empty())
-    {
-        println!(
-            "cargo:rerun-if-changed={}",
-            PathBuf::from(toolchain).display()
-        );
+
+    let target = env::var("TARGET").unwrap_or_default();
+    for variable in toolchain_env_names(&target) {
+        println!("cargo:rerun-if-env-changed={variable}");
+    }
+    let toolchain = resolve_toolchain(&target);
+    if let Some(path) = &toolchain {
+        println!("cargo:rerun-if-changed={}", path.display());
     }
 
     let manifest_dir = PathBuf::from(
@@ -106,9 +98,35 @@ fn main() {
 
     generate_bindings(&csrc, &out_dir, llm);
     emit_mnn_rerun(&mnn_src);
-    let build_dir = build_mnn(&mnn_src, &out_dir, llm);
+    let build_dir = build_mnn(&mnn_src, &out_dir, llm, toolchain.as_deref());
     link_mnn(&build_dir, llm);
     compile_shim(&csrc, &mnn_src, llm);
+}
+
+fn toolchain_env_names(target: &str) -> Vec<String> {
+    let mut names = vec!["MNN_CMAKE_TOOLCHAIN_FILE".to_owned()];
+    if !target.is_empty() {
+        names.push(format!("CMAKE_TOOLCHAIN_FILE_{}", target.replace('-', "_")));
+        names.push(format!("CMAKE_TOOLCHAIN_FILE_{target}"));
+    }
+    names.push("TARGET_CMAKE_TOOLCHAIN_FILE".to_owned());
+    names.push("CMAKE_TOOLCHAIN_FILE".to_owned());
+    names
+}
+
+fn resolve_toolchain(target: &str) -> Option<PathBuf> {
+    toolchain_env_names(target).into_iter().find_map(|name| {
+        env::var_os(name)
+            .filter(|value| !value.is_empty())
+            .map(|value| {
+                let path = PathBuf::from(value);
+                if path.is_absolute() {
+                    path
+                } else {
+                    env::current_dir().unwrap_or_default().join(path)
+                }
+            })
+    })
 }
 
 fn resolve_mnn_src(manifest_dir: &Path) -> PathBuf {
@@ -174,23 +192,14 @@ fn emit_mnn_rerun(mnn_src: &Path) {
     }
 }
 
-fn build_mnn(mnn_src: &Path, out_dir: &Path, llm: bool) -> PathBuf {
+fn build_mnn(mnn_src: &Path, out_dir: &Path, llm: bool, toolchain: Option<&Path>) -> PathBuf {
     let host = env::var("HOST").unwrap_or_default();
     let target = env::var("TARGET").unwrap_or_default();
-    let toolchain = env::var_os("MNN_CMAKE_TOOLCHAIN_FILE")
-        .filter(|value| !value.is_empty())
-        .map(|value| {
-            let path = PathBuf::from(value);
-            if path.is_absolute() {
-                path
-            } else {
-                env::current_dir().unwrap_or_default().join(path)
-            }
-        });
     if !host.is_empty() && !target.is_empty() && host != target && toolchain.is_none() {
         panic!(
             "cross-compiling MNN from host {host} to target {target} requires \
-             MNN_CMAKE_TOOLCHAIN_FILE"
+             MNN_CMAKE_TOOLCHAIN_FILE or CMAKE_TOOLCHAIN_FILE_{}",
+            target.replace('-', "_")
         );
     }
 
@@ -198,17 +207,23 @@ fn build_mnn(mnn_src: &Path, out_dir: &Path, llm: bool) -> PathBuf {
     if llm {
         options.extend_from_slice(LLM_CMAKE_OPTIONS);
     }
+    if host != target && env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("aarch64") {
+        // MNN's ARM82 assembly requires the FP16 extension; Zig's driver does
+        // not propagate `-march` CPU features to assembly inputs, so pass the
+        // architecture directly to the assembler.
+        options.push(("CMAKE_ASM_FLAGS", "-Wa,-march=armv8.2-a+fp16"));
+    }
 
     let source_key = fnv1a_hex(mnn_src.to_string_lossy().as_bytes());
     let feature_key = if llm { "llm" } else { "core" };
-    let tool_key = toolchain_key();
+    let tool_key = toolchain_key(toolchain);
     let build_dir = if tool_key.is_empty() {
         out_dir.join(format!("mnn-build-{feature_key}-{source_key}"))
     } else {
         out_dir.join(format!("mnn-build-{feature_key}-{source_key}-{tool_key}"))
     };
     let fingerprint_path = build_dir.join("mnnx_source_fingerprint.txt");
-    let fingerprint = mnn_fingerprint(mnn_src, &options, llm, toolchain.as_deref());
+    let fingerprint = mnn_fingerprint(mnn_src, &options, llm, toolchain);
     let up_to_date = fs::read_to_string(&fingerprint_path)
         .map(|stored| stored == fingerprint)
         .unwrap_or(false)
@@ -230,7 +245,7 @@ fn build_mnn(mnn_src: &Path, out_dir: &Path, llm: bool) -> PathBuf {
     for (key, value) in &options {
         configure.arg(format!("-D{key}={value}"));
     }
-    if let Some(path) = &toolchain {
+    if let Some(path) = toolchain {
         configure.arg(format!(
             "-DCMAKE_TOOLCHAIN_FILE={}",
             PathBuf::from(path).display()
@@ -288,16 +303,12 @@ fn find_static_library(build_dir: &Path, base: &str) -> Option<PathBuf> {
         .find(|path| path.is_file())
 }
 
-fn toolchain_key() -> String {
+fn toolchain_key(toolchain: Option<&Path>) -> String {
     let mut parts = Vec::new();
-    for variable in [
-        "CC",
-        "CXX",
-        "CFLAGS",
-        "CXXFLAGS",
-        "CMAKE",
-        "MNN_CMAKE_TOOLCHAIN_FILE",
-    ] {
+    if let Some(path) = toolchain {
+        parts.push(format!("toolchain={}", path.display()));
+    }
+    for variable in ["CC", "CXX", "CFLAGS", "CXXFLAGS", "CMAKE"] {
         if let Some(value) = env::var_os(variable).filter(|value| !value.is_empty()) {
             parts.push(format!("{variable}={}", value.to_string_lossy()));
         }
