@@ -2,19 +2,19 @@ English | [简体中文](README.zh-CN.md)
 
 # mnnx
 
+[![CI](https://github.com/ryaningli/mnnx/actions/workflows/ci.yml/badge.svg)](https://github.com/ryaningli/mnnx/actions/workflows/ci.yml)
+[![crates.io](https://img.shields.io/crates/v/mnnx.svg)](https://crates.io/crates/mnnx)
+
 Faithful low-level Rust bindings for [Alibaba MNN](https://github.com/alibaba/MNN)
 and MNN-LLM.
 
-`mnnx` is a thin safe layer over MNN's C++ APIs, with Rust types, ownership,
-lifetimes, error mapping, and builders.
-
 ## Features
 
-- **Core inference** (default build): `Interpreter`, `Session`, `HostTensor`,
-  typed inputs/outputs, resizing, operator callbacks, and session stats.
-- **LLM** (`llm` feature): `Llm`, `LlmConfig`, `Tokenizer`, `LlmOptions`,
-  `SamplerConfig`, media prompts, and `Var` under `mnnx::llm`, including MNN's
-  `response` methods, prompt/KV cache controls, and disk prefix-cache hooks.
+- **Core inference** (default): `Interpreter`, `Session`, `HostTensor`, typed
+  inputs/outputs, resizing, operator callbacks, and session stats.
+- **LLM** (`llm` feature): `mnnx::llm` with `Llm`, `LlmConfig`, `Tokenizer`,
+  `LlmOptions`, `SamplerConfig`, media prompts, `Var`, `response` methods,
+  prompt/KV cache controls, and prefix-cache hooks.
 
 ## Installation
 
@@ -24,19 +24,22 @@ Requirements:
 - CMake and a C++17 compiler
 - `libclang` for `bindgen`
 
-Native builds compile MNN for the host target. For cross-compilation, set
-`MNN_CMAKE_TOOLCHAIN_FILE` to a CMake toolchain file for the target.
+```bash
+cargo add mnnx
+cargo add mnnx --features llm
+```
 
-Build from source:
+To build from a source checkout:
 
 ```bash
 git clone --recurse-submodules <repository-url>
 cd mnnx
 cargo build
-
-# With MNN-LLM/Omni support
 cargo build --features llm
 ```
+
+Cross-compilation uses `MNN_CMAKE_TOOLCHAIN_FILE` (a CMake toolchain file for
+the target).
 
 ## Quick Start
 
@@ -60,9 +63,6 @@ fn main() -> mnnx::Result<()> {
     Ok(())
 }
 ```
-
-Dynamic-shape inputs need `session.resize_input(...)` before running. Outputs
-borrow the session until dropped.
 
 ### LLM (`llm` feature)
 
@@ -95,13 +95,6 @@ fn main() -> mnnx::Result<()> {
 }
 ```
 
-Drive tokens with `reset`, `generate_init`, `forward`, `sample`, `is_stop`,
-and `tokenizer_decode`, or call `Llm::generate`.
-
-For multi-turn chat, let MNN's `response` own template rendering, prompt-cache
-prefix matching, and generation while Rust owns the message list and output
-sink:
-
 ```rust
 use mnnx::llm::{ChatMessage, Llm, LlmOptions};
 
@@ -121,20 +114,6 @@ fn chat(model: &str) -> mnnx::Result<()> {
 }
 ```
 
-`Llm::set_prefix_cache_file` exposes MNN's disk prefix-cache files under the
-configured `prefix_cache_path` (`kvcache_mmap=true` required); callers manage
-directories and filenames and follow MNN's prefix-cache sequence (a
-prefill-only response for the cached base prefix before suffix responses).
-`Llm::save_prefix_cache_file` writes the live KV / linear-attention state into
-that same MNN prefix-file layout with validated metadata markers,
-`Llm::load_prefix_cache_file` validates and restores a saved group into active
-KV without MNN's PendingRead copy pass, `Llm::prefix_cache_has_linear_attention`
-reuses MNN's layout inspection to report whether shorter prefix restores are
-unsupported by linear attention, and `Llm::reset_prefix_cache_state` clears
-prefix bookkeeping without touching live KV.
-`Llm::erase_history` and `Llm::set_kv_cache_info` expose MNN's history/KV
-rollback controls.
-
 ## Examples
 
 ```bash
@@ -148,33 +127,17 @@ cargo run -p mnnx --example mnnx-cli --features llm -- \
   /path/to/model --show-stats
 ```
 
-- `ppocr` — PP-OCR text detection and recognition using core inference. Omit
-  `--det-model` to recognize the whole image as a single line.
-- `mnnx-cli` — interactive multi-turn chat (run without `--prompt`/media) with
-  streaming output, MNN prompt/KV cache reuse, `/help`, `/stats`, `/reset`,
-  `/regen`, and `/exit`; `--show-stats` prints cache-aware prefill/decode stats
-  after every turn (`effective` prompt speed counts cached + evaluated tokens
-  over this turn's prefill time, so cache hits raise it; `eval` reports tokens
-  actually prefilled), and `/stats` prints the last turn's stats even without
-  `--show-stats`. `--prompt` without `-i` and media inputs stay one-shot.
-  Cache flags include `--prompt-cache`/`--no-prompt-cache`,
-  `--reuse-kv`/`--no-reuse-kv` (interactive/response mode), `--kvcache-mmap`,
-  `--prefix-cache-dir`, `--tmp-path`, and `--attention-mode`; one-shot mode
-  rejects the response-only prompt-cache/reuse-kv flags.
+- `ppocr` — PP-OCR text detection and recognition using core inference.
+- `mnnx-cli` — one-shot and interactive multi-turn LLM CLI.
 
 ## Benchmarking
-
-`mnnx-bench` benchmarks a weighted `.mnn` model with deterministic inputs,
-warmup, latency statistics, optional input/output dumps, and reference output
-comparison:
 
 ```bash
 cargo run --release -p mnnx-bench -- \
   --model /path/to/model.mnn --loops 20 --warmup 5 --threads 4
 ```
 
-See [`docs/benchmark.md`](docs/benchmark.md) for options and comparison with
-MNN's `benchmark.out` and `MNNV2Basic`.
+See [`docs/benchmark.md`](docs/benchmark.md) for options.
 
 ## Documentation
 
@@ -190,4 +153,7 @@ MNN's `benchmark.out` and `MNNV2Basic`.
 
 ## License
 
-Apache-2.0. See [`LICENSE`](LICENSE).
+Apache-2.0. See [`LICENSE`](LICENSE). Binaries built with this crate
+statically include [MNN](https://github.com/alibaba/MNN) (Apache-2.0), which
+bundles its own third-party components; see the MNN repository for their
+notices.
