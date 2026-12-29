@@ -3,6 +3,11 @@ name: Release
 on:
   push:
     tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing tag to publish'
+        required: true
 
 env:
   CARGO_TERM_COLOR: always
@@ -13,22 +18,44 @@ jobs:
     steps:
       - uses: actions/checkout@v5
         with:
+          ref: ${{ inputs.tag || github.ref }}
           submodules: recursive
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Install build prerequisites
         run: sudo apt-get update && sudo apt-get install -y cmake clang libclang-dev llvm-dev
+      - name: Determine version
+        id: version
+        run: |
+          VERSION=$(cargo metadata --no-deps --format-version 1 \
+            | python3 -c "import json, sys; d = json.load(sys.stdin); print(next(p['version'] for p in d['packages'] if p['name'] == 'mnnx'))")
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
       - name: Publish mnnx-sys
-        run: cargo publish -p mnnx-sys --token "${CARGO_TOKEN}"
         env:
           CARGO_TOKEN: ${{ secrets.CARGO_TOKEN }}
-      - name: Wait for crates.io index update
-        run: sleep 60
+        run: |
+          if curl -fsS -A 'mnnx-release' "https://crates.io/api/v1/crates/mnnx-sys/${{ steps.version.outputs.version }}" > /dev/null; then
+            echo "mnnx-sys ${{ steps.version.outputs.version }} already published"
+          else
+            cargo publish -p mnnx-sys --token "${CARGO_TOKEN}"
+            sleep 60
+          fi
       - name: Publish mnnx
-        run: cargo publish -p mnnx --token "${CARGO_TOKEN}"
         env:
           CARGO_TOKEN: ${{ secrets.CARGO_TOKEN }}
+        run: |
+          if curl -fsS -A 'mnnx-release' "https://crates.io/api/v1/crates/mnnx/${{ steps.version.outputs.version }}" > /dev/null; then
+            echo "mnnx ${{ steps.version.outputs.version }} already published"
+          else
+            cargo publish -p mnnx --token "${CARGO_TOKEN}"
+          fi
       - name: Create GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "${GITHUB_REF_NAME}" --verify-tag --generate-notes
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          if gh release view "${TAG}" > /dev/null 2>&1; then
+            echo "release ${TAG} already exists"
+          else
+            gh release create "${TAG}" --verify-tag --generate-notes
+          fi
