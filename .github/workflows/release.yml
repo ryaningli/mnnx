@@ -1,0 +1,34 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: recursive
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install build prerequisites
+        run: sudo apt-get update && sudo apt-get install -y cmake clang libclang-dev llvm-dev
+      - name: Publish mnnx-sys
+        run: cargo publish -p mnnx-sys --token "${CARGO_TOKEN}"
+        env:
+          CARGO_TOKEN: ${{ secrets.CARGO_TOKEN }}
+      - name: Wait for crates.io index update
+        run: sleep 60
+      - name: Publish mnnx
+        run: cargo publish -p mnnx --token "${CARGO_TOKEN}"
+        env:
+          CARGO_TOKEN: ${{ secrets.CARGO_TOKEN }}
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "${GITHUB_REF_NAME}" --verify-tag --generate-notes
