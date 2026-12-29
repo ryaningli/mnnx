@@ -3,9 +3,9 @@
 use std::env;
 use std::ffi::OsString;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::UNIX_EPOCH;
 
 const CORE_CMAKE_OPTIONS: &[(&str, &str)] = &[
     ("MNN_BUILD_SHARED_LIBS", "OFF"),
@@ -451,10 +451,21 @@ fn hash_path(path: &Path, root: &Path, hasher: &mut Fnv1a) {
         hasher.write(b"f|");
         hasher.write(metadata.len().to_string().as_bytes());
         hasher.write(b"|");
-        if let Ok(modified) = metadata.modified() {
-            if let Ok(duration) = modified.duration_since(UNIX_EPOCH) {
-                hasher.write(duration.as_nanos().to_string().as_bytes());
+        match fs::File::open(path) {
+            Ok(mut file) => {
+                let mut buffer = [0_u8; 64 * 1024];
+                loop {
+                    match file.read(&mut buffer) {
+                        Ok(0) => break,
+                        Ok(read) => hasher.write(&buffer[..read]),
+                        Err(_) => {
+                            hasher.write(b"read-error");
+                            break;
+                        }
+                    }
+                }
             }
+            Err(_) => hasher.write(b"unreadable"),
         }
     }
     hasher.write(b"\n");
