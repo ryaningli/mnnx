@@ -21,6 +21,8 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
         with:
+          prefix-key: v1
+          cache-workspace-crates: true
           key: ${{ hashFiles('mnnx-sys/build.rs', 'mnnx-sys/vendor/MNN/CMakeLists.txt') }}
       - name: Install build prerequisites
         run: sudo apt-get update && sudo apt-get install -y cmake clang libclang-dev llvm-dev
@@ -58,6 +60,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.85.0
       - uses: Swatinem/rust-cache@v2
         with:
+          prefix-key: v1
+          cache-workspace-crates: true
           key: ${{ hashFiles('mnnx-sys/build.rs', 'mnnx-sys/vendor/MNN/CMakeLists.txt') }}
       - name: Install build prerequisites
         run: sudo apt-get update && sudo apt-get install -y cmake clang libclang-dev llvm-dev
