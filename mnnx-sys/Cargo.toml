@@ -4,8 +4,64 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+readme = "README.md"
 description = "Raw C ABI shim and native build policy for MNN."
+links = "mnn"
+keywords = ["mnn", "ffi", "bindings"]
+categories = ["external-ffi-bindings"]
 build = "build.rs"
+include = [
+    "/build.rs",
+    "/Cargo.toml",
+    "/LICENSE",
+    "/README.md",
+    "/csrc/**",
+    "/src/**",
+    "/tests/**",
+    "vendor/MNN/LICENSE.txt",
+    "vendor/MNN/CMakeLists.txt",
+    "vendor/MNN/cmake/**",
+    "vendor/MNN/include/**",
+    "vendor/MNN/express/**",
+    "vendor/MNN/schema/**",
+    "vendor/MNN/codegen/**",
+    "vendor/MNN/transformers/llm/**",
+    "vendor/MNN/3rd_party/flatbuffers/**",
+    "vendor/MNN/3rd_party/half/**",
+    "vendor/MNN/3rd_party/imageHelper/**",
+    "vendor/MNN/3rd_party/lic/**",
+    "vendor/MNN/3rd_party/musa_compat/**",
+    "vendor/MNN/3rd_party/OpenCLHeaders/**",
+    "vendor/MNN/3rd_party/rapidjson/**",
+    "vendor/MNN/tools/audio/**",
+    "vendor/MNN/tools/converter/CMakeLists.txt",
+    "vendor/MNN/tools/cpp/**",
+    "vendor/MNN/tools/cv/**",
+    "vendor/MNN/source/core/**",
+    "vendor/MNN/source/cv/**",
+    "vendor/MNN/source/geometry/**",
+    "vendor/MNN/source/jni/**",
+    "vendor/MNN/source/math/**",
+    "vendor/MNN/source/plugin/**",
+    "vendor/MNN/source/shape/**",
+    "vendor/MNN/source/utils/**",
+    "vendor/MNN/source/backend/arm82/**",
+    "vendor/MNN/source/backend/coreml/**",
+    "vendor/MNN/source/backend/cpu/**",
+    "vendor/MNN/source/backend/hexagon/**",
+    "vendor/MNN/source/backend/hiai/**",
+    "vendor/MNN/source/backend/metal/**",
+    "vendor/MNN/source/backend/musa/**",
+    "vendor/MNN/source/backend/neuropilot/**",
+    "vendor/MNN/source/backend/nnapi/**",
+    "vendor/MNN/source/backend/opencl/**",
+    "vendor/MNN/source/backend/opengl/**",
+    "vendor/MNN/source/backend/qnn/**",
+    "vendor/MNN/source/backend/rknn/**",
+    "vendor/MNN/source/backend/tensorrt/**",
+    "vendor/MNN/source/backend/vulkan/**",
+]
 
 [features]
 default = []

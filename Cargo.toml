@@ -7,6 +7,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.85"
 license = "Apache-2.0"
+repository = "https://github.com/ryaningli/mnnx"
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
@@ -18,7 +19,20 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+readme = "README.md"
 description = "Faithful low-level Rust bindings for Alibaba MNN and MNN-LLM."
+keywords = ["mnn", "inference", "llm", "ffi", "deep-learning"]
+categories = ["external-ffi-bindings", "multimedia", "science"]
+exclude = [
+    ".github/**",
+    ".gitignore",
+    ".gitmodules",
+    ".editorconfig",
+    ".gitattributes",
+    "AGENTS.md",
+    "CLAUDE.md",
+]
 
 [features]
 default = []
