@@ -19,6 +19,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+      # Bump prefix-key when the MNN submodule changes so cached MNN builds refresh.
       - uses: Swatinem/rust-cache@v2
         with:
           prefix-key: v1
@@ -58,6 +59,7 @@ jobs:
         with:
           submodules: recursive
       - uses: dtolnay/rust-toolchain@1.85.0
+      # Bump prefix-key when the MNN submodule changes so cached MNN builds refresh.
       - uses: Swatinem/rust-cache@v2
         with:
           prefix-key: v1
